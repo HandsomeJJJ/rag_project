@@ -18,6 +18,8 @@ const editingTitle = ref('');
 const openMenuSessionId = ref(null);
 const copiedMessageIndex = ref(null);
 const activeController = ref(null);
+const openCitations = ref({});
+const isDev = Boolean(import.meta.env.DEV);
 const activeTitle = computed(
   () =>
     sessions.value.find((s) => s.session_id === activeId.value)?.title ||
@@ -199,6 +201,8 @@ async function streamQuestion(text, replaceIndex = null) {
         const data = block.match(/^data:\s*(.*)$/m)?.[1];
         if (event === 'session' && data && !controller.signal.aborted)
           activeId.value = JSON.parse(data).session_id;
+        else if (event === 'sources' && data) answer.sources = JSON.parse(data);
+        else if (event === 'trace' && data) answer.trace = JSON.parse(data);
         else if (event === 'error' && data)
           throw new Error(JSON.parse(data).detail || '回答生成失败');
         else if (!event && data)
@@ -206,12 +210,23 @@ async function streamQuestion(text, replaceIndex = null) {
       }
       await scrollBottom();
     }
+    // 溯源与耗时只属于本次生成（后端历史文件不存这些），覆盖前先按位置保留。
+    const preserved = messages.value.map((item) => ({
+      sources: item.sources,
+      trace: item.trace,
+    }));
     await loadSessions();
     if (activeId.value) {
       const refreshed = sessions.value.find(
         (session) => session.session_id === activeId.value
       );
-      if (refreshed) messages.value = refreshed.messages;
+      if (refreshed) {
+        refreshed.messages = refreshed.messages.map((message, index) => ({
+          ...message,
+          ...(preserved[index] || {}),
+        }));
+        messages.value = refreshed.messages;
+      }
     }
   } catch (err) {
     if (err.name === 'AbortError') return;
@@ -242,6 +257,13 @@ function regenerate(messageIndex) {
     return;
   }
   streamQuestion(text, messageIndex);
+}
+
+function toggleCitations(messageIndex) {
+  openCitations.value = {
+    ...openCitations.value,
+    [messageIndex]: !openCitations.value[messageIndex],
+  };
 }
 
 async function copyAnswer(messageIndex, text) {
@@ -438,6 +460,37 @@ onMounted(async () => {
                     )
                   "
                 ></div>
+                <div
+                  v-if="message.role === 'assistant' && message.sources && message.sources.cited && message.sources.cited.length"
+                  class="citations"
+                >
+                  <button
+                    class="citation-toggle"
+                    type="button"
+                    @click="toggleCitations(index)"
+                  >
+                    引用条文 {{ message.sources.cited.length }} 处 ·
+                    {{ openCitations[index] ? '收起' : '展开' }}
+                  </button>
+                  <ul v-if="openCitations[index]" class="citation-list">
+                    <li v-for="item in message.sources.cited" :key="item.article">
+                      <b>{{ item.article }}</b>
+                      <span class="citation-source">{{ item.source }}</span>
+                      <small v-if="item.expanded">相邻条文自动补齐</small>
+                      <p>{{ item.preview }}</p>
+                    </li>
+                  </ul>
+                </div>
+                <div
+                  v-if="isDev && message.role === 'assistant' && message.trace"
+                  class="trace-line"
+                >
+                  evidence {{ message.trace.evidence_chunks }} · expanded
+                  {{ message.trace.expanded_chunks || 0 }} · tool_rounds
+                  {{ message.trace.tool_rounds }} · rewritten
+                  {{ message.trace.rewritten }} · rerank
+                  {{ message.trace.reranked }} · {{ message.trace.latency_ms }}ms
+                </div>
                 <div
                   v-if="message.role === 'assistant' && message.content && !busy"
                   class="message-actions"

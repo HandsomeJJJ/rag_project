@@ -1,5 +1,11 @@
+import os
+import sys
 import unittest
 from pathlib import Path
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 from core import config as c
 from ingestion.legal_chunker import build_chunks_from_article_units, parse_legal_article_units

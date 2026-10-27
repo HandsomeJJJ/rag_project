@@ -437,6 +437,60 @@ textarea {
 }
 .message-actions button:hover { background: #c9e8ce; }
 
+/* 引用溯源：默认只一行，展开后给出条文与原文预览 */
+.citations { margin-top: 10px; }
+.citation-toggle {
+  padding: 5px 9px;
+  border: 1px solid #a9d4af;
+  border-radius: 7px;
+  background: #eef8ef;
+  color: #3f6547;
+  cursor: pointer;
+  font-size: 13px;
+}
+.citation-toggle:hover { background: #d9f0dc; }
+.citation-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.citation-list li {
+  padding: 8px 10px;
+  border: 1px solid #c4dfd8;
+  border-radius: 8px;
+  background: #f3faf4;
+}
+.citation-list b { color: #274a31; font-size: 13px; }
+.citation-source {
+  margin-left: 6px;
+  color: #63806b;
+  font-size: 12px;
+}
+.citation-list small {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: #dff0e4;
+  color: #4c6b55;
+  font-size: 11px;
+}
+.citation-list p {
+  margin: 4px 0 0;
+  color: #4a6350;
+  font-size: 12px;
+  line-height: 1.6;
+}
+/* 开发态才显示的链路指标，用于本地核对召回与工具轮次 */
+.trace-line {
+  margin-top: 6px;
+  color: #7a8f80;
+  font-size: 11px;
+  font-family: ui-monospace, Menlo, monospace;
+}
+
 .markdown-body {
   overflow-wrap: anywhere;
   color: #354a39;

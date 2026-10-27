@@ -12,6 +12,9 @@ langchain>=1.0.0,<2.0.0
 langchain-core>=1.0.0,<2.0.0
 # LangChain社区集成组件（通义千问大模型、嵌入模型封装）
 langchain-community>=0.4.0,<0.5.0
+# OpenAI 兼容协议客户端：DashScope 的 compatible-mode 走这里，是本项目唯一能拿到
+# token 级增量的路径（实测 ChatTongyi.astream 只返回 1 个块）
+langchain-openai>=0.3.0,<2.0.0
 # LangChain与Chroma向量库的专用集成包
 langchain-chroma>=1.0.0,<2.0.0
 # LangChain文本分割器独立包（RecursiveCharacterTextSplitter依赖）

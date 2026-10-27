@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from urllib.parse import urljoin
 
@@ -17,11 +18,13 @@ mcp = FastMCP("web-search", json_response=True)
 
 # DuckDuckGo 的 HTML 搜索接口，返回结果较为简洁，适合快速抓取和解析
 def _search_duckduckgo(query: str, max_results: int) -> list[dict[str, str]]:
+    # 超时压到 8 秒：搜索不可用时快速失败并让模型改答，而不是拖住整轮对话。
+    timeout = float(os.getenv("SEARCH_TIMEOUT_SECONDS", "8"))
     resp = requests.get(
         "https://html.duckduckgo.com/html/",
         params={"q": query},
         headers={"User-Agent": USER_AGENT},
-        timeout=20,
+        timeout=timeout,
     )
     resp.raise_for_status()
     html = resp.text

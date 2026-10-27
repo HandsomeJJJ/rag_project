@@ -31,3 +31,7 @@ md5.text
 doc/**/*.txt
 doc/**/*.md
 doc/**/*.markdown
+
+# 会话存储的锁边车文件（运行时产生，不入库）
+chat_history/*.lock
+chat_history/*.tmp

@@ -16,6 +16,60 @@ SECTION_PATTERN = re.compile(r"(?m)^第[一二三四五六七八九十百千零�
 ARTICLE_PATTERN = re.compile(r"第[一二三四五六七八九十百千零〇0-9]+\s*条")
 ARTICLE_LINE_EXTRACT_PATTERN = re.compile(r"^(第[一二三四五六七八九十百千零〇0-9]+\s*条)[\s　]+(.*)$")
 
+# 条内"款/项"标记：（一）…、1.…、以及中文序号加顿号。
+ARTICLE_ITEM_PATTERN = re.compile(r"^\s*(?:（[一二三四五六七八九十]+）|\([0-9]+\)|[0-9]+[\.、])")
+
+# 把一个超过上限的长条按款项切成若干片，返回 (文本, 片序号, 总片数)。
+def split_long_article(text: str, max_chars: int):
+	"""超长条的二级切分：优先按款项标记切，标记不足时按句号兜底。"""
+	if len(text) <= max_chars:
+		return [(text, 1, 1)]
+
+	lines = [line for line in text.split("\n") if line.strip()]
+	segments: list[str] = []
+	current: list[str] = []
+	for line in lines:
+		if ARTICLE_ITEM_PATTERN.match(line) and current:
+			segments.append("\n".join(current))
+			current = [line]
+		else:
+			current.append(line)
+	if current:
+		segments.append("\n".join(current))
+
+	# 没有款项标记时，退化为按句子边界累加。
+	if len(segments) <= 1:
+		segments = re.split(r"(?<=。)", text)
+		segments = [seg for seg in segments if seg.strip()]
+	if len(segments) <= 1:
+		# 极端情况：既无标记也无句号，按上限硬切保证不越界。
+		pieces = [text[i : i + max_chars] for i in range(0, len(text), max_chars)]
+		total = len(pieces)
+		return [(piece, idx + 1, total) for idx, piece in enumerate(pieces)]
+
+	pieces: list[str] = []
+	buffer = ""
+	for seg in segments:
+		candidate = f"{buffer}\n{seg}" if buffer else seg
+		if buffer and len(candidate) > max_chars:
+			pieces.append(buffer)
+			buffer = seg
+		else:
+			buffer = candidate
+	if buffer:
+		pieces.append(buffer)
+
+	# 单个片段仍超限（某一项特别长）时，对它再做一次硬切。
+	final: list[str] = []
+	for piece in pieces:
+		if len(piece) <= max_chars:
+			final.append(piece)
+		else:
+			final.extend([piece[i : i + max_chars] for i in range(0, len(piece), max_chars)])
+
+	total = len(final)
+	return [(piece, idx + 1, total) for idx, piece in enumerate(final)]
+
 
 def _last_match_text(pattern: re.Pattern, text: str):
 	matches = list(pattern.finditer(text))
@@ -145,20 +199,30 @@ def build_chunks_from_article_units(article_units: list[dict], max_chars: int, o
 			first = selected[0]
 			last = selected[-1]
 
-			metadata_list.append(
-				{
-					"source": "",
-					"create_time": now,
-					"operator": "",
-					"part": first["part"],
-					"chapter": first["chapter"],
-					"section": first["section"],
-					"article_no": first["article_no"],
-					"article_end": chapter_end_map.get(first["chapter"], last["article_no"]),
-					"chunk_article_end": last["article_no"],
-				}
+			# 单条超上限时按款/项切成多片，片内仍保持同一条号与同一章节归属。
+			pieces = (
+				split_long_article(chunk_text, max_chars)
+				if len(selected) == 1 and len(chunk_text) > max_chars
+				else [(chunk_text, 1, 1)]
 			)
-			chunks.append(chunk_text)
+
+			for piece_text, piece_index, piece_total in pieces:
+				metadata_list.append(
+					{
+						"source": "",
+						"create_time": now,
+						"operator": "",
+						"part": first["part"],
+						"chapter": first["chapter"],
+						"section": first["section"],
+						"article_no": first["article_no"],
+						"article_end": chapter_end_map.get(first["chapter"], last["article_no"]),
+						"chunk_article_end": last["article_no"],
+						"article_piece": piece_index,
+						"article_piece_total": piece_total,
+					}
+				)
+				chunks.append(piece_text)
 
 			next_i = end - overlap_articles
 			i = next_i if next_i > start else start + 1
@@ -243,6 +307,7 @@ def build_legal_chunk_metadata(
 __all__ = [
 	"parse_legal_article_units",
 	"build_chunks_from_article_units",
+	"split_long_article",
 	"extract_chapter_article_end_map",
 	"build_legal_chunk_metadata",
 ]

@@ -942,8 +942,10 @@ if prompt:
         unsafe_allow_html=True,
     )
 
-    rag_chain = st.session_state["rag"].chain
-    stream = rag_chain.stream({"input": prompt}, session_config)
+    # 链内部已改成 async 生成器（真流式），LangChain 不允许对它调用同步 .stream()，
+    # 因此走 RagService 的同步桥接：独立线程 + 独立事件循环，逐块取回增量。
+    rag_service = st.session_state["rag"]
+    stream = rag_service.stream_sync(prompt, st.session_state["active_session_id"])
 
     # 流式输出：逐字显示纯文本，避免 markdown 结构先蹦出来
     placeholder = st.empty()

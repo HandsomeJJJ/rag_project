@@ -14,10 +14,40 @@ from langchain_core.messages import (
     message_to_dict,
     messages_from_dict,
 )
-from langchain_community.chat_models.tongyi import ChatTongyi
-from langchain.chat_models import init_chat_model
 
 from core import config
+from core.llm_factory import build_chat_model
+
+try:  # POSIX 才有 fcntl；Windows 下退回"临时文件 + 原子替换"。
+    import fcntl
+except ImportError:  # pragma: no cover - platform dependent
+    fcntl = None
+
+
+def _atomic_write(path: str, payload: str) -> None:
+    """加锁写临时文件再原子替换，避免同一会话并发写把历史写坏。
+
+    锁必须打在稳定的 `<path>.lock` 上：给各自的临时文件加锁并不能互斥。
+    """
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    lock_path = f"{path}.lock"
+    temp_path = f"{path}.{os.getpid()}.tmp"
+
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            with open(temp_path, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, path)
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
 
 
 def _debug_log(message: str) -> None:
@@ -27,17 +57,8 @@ def _debug_log(message: str) -> None:
 
 
 def _build_light_model():
-    """构建轻量模型实例，专用于内部摘要任务，失败时自动回退。"""
-    try:
-        # model: 实际调用的轻量模型名称，例如 qwen-turbo。
-        model = config.light_model_name
-        return init_chat_model(
-            model=model,
-            model_provider="tongyi",
-        )
-    except Exception:
-        # 回退策略：保持历史兼容（老方法初始化），避免因为新版初始化失败导致主链路不可用。
-        return ChatTongyi(model=config.light_model_name)
+    """构建轻量模型实例，专用于内部摘要任务，与生成链路共用同一构造入口。"""
+    return build_chat_model(config.light_model_name)
 
 
 def _estimate_message_tokens(message: BaseMessage) -> int:
@@ -73,21 +94,21 @@ def _is_summary_message(message: BaseMessage) -> bool:
 def _build_summary_prompt(existing_summary: str, transcript: str) -> str:
     """构建摘要提示词，要求输出结构化且可持续追加的会话记忆。"""
     return (
-        "你是对话记忆压缩器。请将以下历史对话压缩为简洁摘要，供后续多轮问答使用。\\n"
-        "要求：\\n"
-        "1) 保留关键事实、用户诉求、结论与未解决问题。\\n"
-        "2) 删除寒暄、重复表达、无信息量句子。\\n"
-        "3) 输出使用中文，控制在 6-12 条要点。\\n"
-        "4) 若已有旧摘要，请在其基础上增量更新，而不是简单重复。\\n\\n"
-        f"旧摘要：\\n{existing_summary or '（无）'}\\n\\n"
-        f"待压缩对话：\\n{transcript or '（无）'}"
+        "你是对话记忆压缩器。请将以下历史对话压缩为简洁摘要，供后续多轮问答使用。\n"
+        "要求：\n"
+        "1) 保留关键事实、用户诉求、结论与未解决问题。\n"
+        "2) 删除寒暄、重复表达、无信息量句子。\n"
+        "3) 输出使用中文，控制在 6-12 条要点。\n"
+        "4) 若已有旧摘要，请在其基础上增量更新，而不是简单重复。\n\n"
+        f"旧摘要：\n{existing_summary or '（无）'}\n\n"
+        f"待压缩对话：\n{transcript or '（无）'}"
     )
 
 
 def _fallback_summary(existing_summary: str, transcript: str) -> str:
     """轻量兜底摘要：当模型调用失败时，仍保证压缩流程可执行。"""
     # merged_text: 把旧摘要与新对话拼接，做最小可用截断。
-    merged_text = "\\n".join(part for part in [existing_summary, transcript] if part).strip()
+    merged_text = "\n".join(part for part in [existing_summary, transcript] if part).strip()
     if not merged_text:
         return ""
     # max_chars: 使用配置控制摘要最大字符，防止摘要本身无限增长。
@@ -112,7 +133,7 @@ def _summarize_messages(
         lines.append(f"[{role_label}] {str(message.content)}")
 
     # transcript: 可被摘要模型消费的原始会话文本。
-    transcript = "\\n".join(lines)
+    transcript = "\n".join(lines)
     # prompt_text: 摘要任务提示词。
     prompt_text = _build_summary_prompt(existing_summary_text, transcript)
 
@@ -226,7 +247,7 @@ def _compress_messages(all_messages: list[BaseMessage]) -> list[BaseMessage]:
     compressed_messages: list[BaseMessage] = []
     if new_summary_text:
         summary_tag = config.memory_summary_tag
-        summary_message = SystemMessage(content=f"{summary_tag}\\n{new_summary_text}")
+        summary_message = SystemMessage(content=f"{summary_tag}\n{new_summary_text}")
         compressed_messages.append(summary_message)
     compressed_messages.extend(_flatten_rounds(recent_rounds))
 
@@ -248,7 +269,7 @@ def _compress_messages(all_messages: list[BaseMessage]) -> list[BaseMessage]:
         compressed_messages = []
         if new_summary_text:
             summary_tag = config.memory_summary_tag
-            compressed_messages.append(SystemMessage(content=f"{summary_tag}\\n{new_summary_text}"))
+            compressed_messages.append(SystemMessage(content=f"{summary_tag}\n{new_summary_text}"))
         compressed_messages.extend(_flatten_rounds(recent_rounds))
 
     output_tokens = _estimate_messages_tokens(compressed_messages)
@@ -293,8 +314,7 @@ class FileChatMessageHistory(BaseChatMessageHistory):
         compressed_messages = _compress_messages(all_messages)
         # serialized: LangChain 标准消息字典格式，便于后续反序列化。
         serialized = [message_to_dict(message) for message in compressed_messages]
-        with open(self.file_path, "w", encoding="utf-8") as f:
-            json.dump(serialized, f)
+        _atomic_write(self.file_path, json.dumps(serialized))
         _touch_session_updated_at(self.session_id)
 
     @property
@@ -310,8 +330,7 @@ class FileChatMessageHistory(BaseChatMessageHistory):
 
     def clear(self) -> None:
         """清空当前会话历史。"""
-        with open(self.file_path, "w", encoding="utf-8") as f:
-            json.dump([], f)
+        _atomic_write(self.file_path, json.dumps([]))
 
 # 调用历史记录接口
 def get_history(session_id: str):
@@ -347,8 +366,9 @@ def _load_meta() -> dict[str, Any]:
 # 保存会话元数据到磁盘
 def _save_meta(meta: dict[str, Any]) -> None:
     """保存会话元数据到磁盘。"""
-    with open(_meta_file(), "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
+    _atomic_write(
+        str(_meta_file()), json.dumps(meta, ensure_ascii=False, indent=2)
+    )
 
 
 def get_session_metadata(session_id: str) -> dict[str, Any]:
@@ -407,8 +427,7 @@ def save_history_messages(
     stored_messages = _compress_messages(messages) if compress else messages
     file_path = _history_dir() / session_id
     serialized = [message_to_dict(message) for message in stored_messages]
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump(serialized, f)
+    _atomic_write(str(file_path), json.dumps(serialized))
     if touch:
         _touch_session_updated_at(session_id)
 
@@ -427,11 +446,15 @@ def list_session_ids() -> list[str]:
     """列出全部会话 ID，并按置顶、更新时间、字母序排序。"""
     directory = _history_dir()
     meta = _load_meta()
-    # sessions: 收集到的会话文件名列表。
+    # sessions: 收集到的会话文件名列表。锁文件与临时文件的命名也带 chat_ 前缀，
+    # 必须显式排除，否则会话列表里会出现幽灵条目。
     sessions: list[str] = []
     for file in directory.iterdir():
-        if file.is_file() and file.name.startswith("chat_"):
-            sessions.append(file.name)
+        if not file.is_file() or not file.name.startswith("chat_"):
+            continue
+        if file.name.endswith((".lock", ".tmp")) or ".tmp" in file.name:
+            continue
+        sessions.append(file.name)
 
     def sort_key(session_id: str):
         """构造排序键：置顶优先，其次最近修改时间，再按 ID。"""
@@ -445,10 +468,11 @@ def list_session_ids() -> list[str]:
 
 # 删除指定会话历史及其元数据
 def delete_history(session_id: str) -> None:
-    """删除指定会话历史及其元数据。"""
+    """删除指定会话历史及其元数据（含锁文件）。"""
     file_path = _history_dir() / session_id
-    if file_path.exists() and file_path.is_file():
-        file_path.unlink()
+    for candidate in (file_path, Path(f"{file_path}.lock")):
+        if candidate.exists() and candidate.is_file():
+            candidate.unlink()
 
     meta = _load_meta()
     if session_id in meta:

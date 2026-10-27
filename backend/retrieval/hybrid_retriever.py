@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 from langchain_core.documents import Document
@@ -44,12 +44,28 @@ def rrf_fuse(
             score_map[key] = score_map.get(key, 0.0) + 1.0 / (rrf_k + idx)
 
     ranked_keys = sorted(score_map.keys(), key=lambda k: score_map[k], reverse=True)
-    return [doc_map[k] for k in ranked_keys[:top_k]]
+    return [doc_map[k] for k in ranked_keys[:top_k]][:max(0, top_k)]
+
+
+def _corpus_fingerprint(all_docs: list[Document]) -> str:
+    """索引失效指纹：条数 + 内容总量 + 最新入库时间 + 首尾条号。
+
+    只用条数会让"删一条加一条"读到旧索引；这里加内容与时间维度做补偿。
+    """
+    if not all_docs:
+        return "empty"
+    total_chars = sum(len(doc.page_content) for doc in all_docs)
+    latest_create = max(
+        (str((doc.metadata or {}).get("create_time", "")) for doc in all_docs), default=""
+    )
+    first_key = _doc_key(all_docs[0])
+    last_key = _doc_key(all_docs[-1])
+    return f"{len(all_docs)}:{total_chars}:{latest_create}:{first_key[-8:]}:{last_key[-8:]}"
 
 # 混合召回服务，结合向量检索和 BM25 检索，最终通过 RRF 融合结果。
 @dataclass
 class HybridRetrieverService:
-    """混合召回：向量并行 BM25，最终 RRF 融合。"""
+    """混合召回：向量并行 BM25，RRF 融合，可选精排与邻条扩展。"""
 
     get_vector_docs: Callable[[str, int], list[Document]]
     get_all_docs: Callable[[], list[Document]]
@@ -57,26 +73,45 @@ class HybridRetrieverService:
     bm25_k: int = 20
     final_k: int = 6
     rrf_k: int = 60
+    candidate_k: int = 0  # 送入精排的候选池大小；0 表示等于 final_k
+    rerank_fn: Callable[[str, list[Document], int], list[Document]] | None = None
+    expansion_fn: Callable[[list[Document]], list[Document]] | None = None
 
     _bm25_retriever: BM25Retriever | None = None
-    _bm25_built_on_count: int = -1
-# 如果文档数量没变，就继续用旧的 BM25 索引；如果文档数量变化则重新构建。
+    _bm25_fingerprint: str = field(default="", repr=False)
+    _cached_count: int = field(default=-1, repr=False)
+
+    @property
+    def bm25_built_on_count(self) -> int:
+        """当前倒排索引对应的文档条数（用于测试与调试）。"""
+        return self._cached_count
+
+# 索引只在"内容指纹"变化时重建；条数只是指纹的一个维度。
     def _ensure_bm25(self):
         all_docs = self.get_all_docs()
         count = len(all_docs)
         if count == 0:
             self._bm25_retriever = None
-            self._bm25_built_on_count = 0
+            self._bm25_fingerprint = "empty"
+            self._cached_count = 0
             return
 
-        if self._bm25_retriever is not None and self._bm25_built_on_count == count:
+        fingerprint = _corpus_fingerprint(all_docs)
+        if self._bm25_retriever is not None and self._bm25_fingerprint == fingerprint:
             return
 
         retriever = BM25Retriever.from_documents(all_docs, preprocess_func=_char_tokenize)
         retriever.k = self.bm25_k
         self._bm25_retriever = retriever
-        self._bm25_built_on_count = count
-# 召回接口，先获取向量检索结果，再获取 BM25 检索结果，最后通过 RRF 融合返回最终结果。
+        self._bm25_fingerprint = fingerprint
+        self._cached_count = count
+
+    def _pool_size(self) -> int:
+        if self.candidate_k and self.candidate_k > self.final_k:
+            return self.candidate_k
+        return self.final_k if self.rerank_fn is None else max(self.final_k, 20)
+
+# 召回接口：双路召回 → RRF 融合 → 可选精排 → 可选邻条扩展。
     def retrieve(self, query: str) -> list[Document]:
         vector_docs = self.get_vector_docs(query, self.vector_k)
 
@@ -88,4 +123,21 @@ class HybridRetrieverService:
         if not vector_docs and not bm25_docs:
             return []
 
-        return rrf_fuse([vector_docs, bm25_docs], top_k=self.final_k, rrf_k=self.rrf_k)
+        pool = rrf_fuse([vector_docs, bm25_docs], top_k=self._pool_size(), rrf_k=self.rrf_k)
+
+        if self.rerank_fn is not None and len(pool) > 1:
+            try:
+                pool = self.rerank_fn(query, pool, self.final_k)
+            except Exception as exc:  # 精排异常不影响可用性
+                print(f"[RETRIEVAL] 精排异常，使用 RRF 顺序: {type(exc).__name__}: {exc}")
+                pool = pool[: self.final_k]
+        else:
+            pool = pool[: self.final_k]
+
+        if self.expansion_fn is not None:
+            try:
+                pool = self.expansion_fn(pool)
+            except Exception as exc:
+                print(f"[RETRIEVAL] 邻条扩展异常，跳过: {type(exc).__name__}: {exc}")
+
+        return pool
