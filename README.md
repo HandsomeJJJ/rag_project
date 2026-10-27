@@ -61,8 +61,7 @@ Embedding + BM25 混合召回 -> RRF 融合 -> 精排与邻条扩展 -> Qwen 判
 │   ├── src/              # Vue 聊天页、会话列表和 API 调用
 │   ├── package.json      # 前端依赖与 dev/build 脚本
 │   ├── vite.config.*     # Vite 配置
-│   ├── nginx.conf        # Docker 静态服务及 API 代理
-│   └── Dockerfile        # Vite 构建 + Nginx 静态托管
+│   └── Dockerfile        # Vite 构建 + Nginx 静态托管（仅托管 dist，无 API 代理）
 ├── .github/workflows/    # CI（后端单测 + 覆盖率 + 前端构建）
 ├── data/                 # 原始法律文本和知识文件
 ├── chroma_db/            # Chroma 持久化目录
@@ -192,9 +191,9 @@ cd backend
 uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-PowerShell 可从项目根目录运行 `backend\.venv\Scripts\Activate.ps1`，然后执行 `cd backend` 和上述 `uvicorn` 命令。启动后可访问 `http://localhost:8000/docs` 查看接口文档、访问 `http://localhost:8000/health` 检查服务。
+PowerShell 可从项目根目录运行 `backend\.venv\Scripts\Activate.ps1`，然后执行 `cd backend` 和上述 `uvicorn` 命令。启动后可访问 `http://localhost:8000/docs` 查看接口文档、访问 `http://localhost:8000/health` 检查服务。MCP 配置里写裸 `python`/`python3` 时会被解析成当前解释器（`MCP_RESOLVE_PYTHON=0` 可关闭），因此**不激活 venv 也能起 MCP Server**，不再依赖 PATH 里恰好是哪一个 python。
 
-主要接口：`GET /health`、`GET /sessions`、`PATCH /sessions/{session_id}`、`DELETE /sessions/{session_id}`、`POST /sessions/{session_id}/pin`、`POST /chat`（SSE 流式响应）和 `POST /upload`（UTF-8 TXT）。`/chat` 支持通过 `regenerate_message_index` 请求重新生成并替换对应回答。应用启动时初始化一次 `RagService` 和 `KnowledgeBaseService`。可用 `CORS_ORIGINS` 配置允许的前端源。
+主要接口：`GET /health`、`GET /sessions`、`PATCH /sessions/{session_id}`、`DELETE /sessions/{session_id}`、`POST /sessions/{session_id}/pin`、`POST /chat` 和 `POST /upload`（UTF-8 TXT，单文件上限 20 MB）。`/chat` 走 SSE，事件共 6 类：`session`（回权威会话 id）、无名 `data`（文本增量，token 级）、`sources`（引用溯源）、`trace`（本次链路指标）、`error`、`done`；支持通过 `regenerate_message_index` 请求重新生成并替换对应回答，客户端 abort 时该轮问答不写入历史。应用启动时初始化一次 `RagService` 和 `KnowledgeBaseService`（含 MCP 长驻连接，停止时随 lifespan 回收）。可用 `CORS_ORIGINS` 配置允许的前端源；设置 `API_AUTH_TOKEN` 后所有接口要求 `Authorization: Bearer <token>` 或 `x-api-key`，未设置则完全不校验。
 
 ### 6.2 启动 Vue3 前端
 
@@ -229,7 +228,9 @@ docker compose up --build -d
 docker compose logs -f backend
 ```
 
-Vue 页面访问 `http://localhost:8080`，API 健康检查访问 `http://localhost:8000/health`。后端镜像从 `./backend` 构建，前端镜像从 `./frontend` 构建；Compose 将根目录的 `data/`、`chroma_db/`、`chat_history/`、`mcp_servers.json` 及 `md5.text` 挂载给后端。前端 Nginx 将 `/api` 请求转发到后端。查看前端和后端日志可分别运行 `docker compose logs -f frontend` 与 `docker compose logs -f backend`。关闭服务：
+Vue 页面访问 `http://localhost:8080`，API 健康检查访问 `http://localhost:8000/health`。后端镜像从 `./backend` 构建，前端镜像从 `./frontend` 构建；Compose 将根目录的 `data/`、`chroma_db/`、`chat_history/`、`mcp_servers.json` 及 `md5.text` 挂载给后端。
+
+> **当前实际形态**：前端 Nginx 只托管构建出的静态 `dist`，**没有 `/api` 反向代理**（仓库里没有 `frontend/nginx.conf`，`frontend/Dockerfile` 也不 COPY 它）。浏览器按 `VITE_API_BASE_URL`（默认 `http://localhost:8000`）**跨域直连后端**，靠后端 `CORS_ORIGINS` 放行。所以宿主机浏览器能访问，但把前端暴露给别人时，对方浏览器会去连它自己的 `localhost:8000` —— 那种场景必须显式设置 `VITE_API_BASE_URL`。若要补代理，需要新增含 `location /api { proxy_pass http://backend:8000; proxy_buffering off; }` 的 nginx.conf 并在 Dockerfile 里 COPY（`proxy_buffering off` 对 SSE 是必需的）。查看前端和后端日志可分别运行 `docker compose logs -f frontend` 与 `docker compose logs -f backend`。关闭服务：
 
 ```bash
 docker compose down
