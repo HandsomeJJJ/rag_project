@@ -24,8 +24,24 @@ pyrefly.toml
 *.pt
 *.pth
 chroma_db/          # Chroma 本地数据库
+                    # 注：chroma_db/chroma.sqlite3 早于本规则就已入库，仍被跟踪，
+                    # 所以每次起服务产生的 acquire_write 记账会让 git status 变脏；
+                    # 不想留脏就用 git checkout -- chroma_db/chroma.sqlite3 还原。
 
 md5.text
+
+# 测试与覆盖率产物
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.pytest_cache/
+
+# macOS 目录元数据（垃圾文件，含网络盘副本）
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
 
 # 文档草稿（不提交到 GitHub）
 doc/**/*.txt
