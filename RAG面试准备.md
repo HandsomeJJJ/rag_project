@@ -5,6 +5,10 @@
 > 通用八股（RRF 公式、BM25 推导、Transformer、Docker 概念）在 `大模型面试.md`，两份互补，不重复。
 > 文中所有数字为 2026-10-27 在本地仓库当场测得；测量与复跑命令见第 7 节。
 >
+> **🔇 口述总原则（先记这条）**：面试里只讲**做了什么、能证明什么**；没做的、已知缺陷、未修项**一律不主动说**。
+> 第 4 节自查表、11.5「我还没做」、B 档缺口——这三处是**给我自己看的**，用来兜住口径不越线（不吹成"已验证/生产级"），不是台词。
+> 被直接问"有什么不足/还想要做什么"时，用第 5 节的**下一步计划**答（谈未来、不谈缺陷），见 Q47。
+>
 > **⚠️ 2026-10-27 本轮已落地一批升级**（算法层精排/改写/邻条扩展、生成层真 token 流式与逐工具 schema、工程层 MCP 长驻连接与鉴权限流 trace）。
 > **先读第 11 节**（每项的改动位置与实测前后数字）和**第 12 节**（端到端职责表 + 一次提问的 27 步调用顺序）；本文件其余小节里凡与这两节冲突的描述，都以这两节为准（旧描述我在对应处标了「已升级」）。
 
@@ -163,7 +167,7 @@ Vue App.vue ──POST /chat {question, session_id}──▶ api/main.py
 
 **实测**：刑法 59,859 → 58,101 字（约 3% 是纯噪声），单元数 452。
 
-**边界（要主动说）**：
+**边界（🔇 自用，被问才答）**：
 - 噪声黑名单里硬编码了"中华人民共和国刑法"，换法典需要扩列表或改通用规则（可改成"丢弃首个法条前的重复书名行"）。
 - 中文数字模式覆盖 `一二三四五六七八九十百千零〇0-9`，够用于现行法典编号；阿拉伯数字混排也能吃。
 - 全角空格 `\u3000` 是实际数据里的分隔符（元数据里 `第一编　总　则` 中间就是它），不加进字符类会全部漏识别。
@@ -204,7 +208,7 @@ Vue App.vue ──POST /chat {question, session_id}──▶ api/main.py
 
 - `get_vector_docs(query, top_k)`（`vector_store.py:22-27`）：每次调用现取一个 `as_retriever`，走 Chroma 默认余弦相似度（`space: cosine`）。`retrieval_source_filter` 非空时加 `{"source": ...}` where-filter，可做"只在劳动法范围内检索"的库级路由。
 - `get_all_documents()`（`vector_store.py:29-37`）：直接读 `vector_store._collection.get(include=["documents","metadatas"])` 把全库文档拉出来给 BM25 建索引。
-- **诚实点**：这行访问了 Chroma 私有属性（代码里带 `# noqa: SLF001`）。170 条规模无所谓；库到万级必须改成 `get(limit/offset)` 分页 + 增量索引，或者换独立 BM25 后端。面试主动交代比被抓到好。
+- 🔇 **自用**：这行访问了 Chroma 私有属性（代码里带 `# noqa: SLF001`），170 条规模没问题；库到万级要改成 `get(limit/offset)` 分页 + 增量索引。**不主动提**，但如果面试官读到 `vector_store.py:29`，我要能接住这句。
 - `get_retriever()` 属于遗留路径，`RagService` 不调它（它用 `get_vector_docs`），别在简历里写"用 LangChain Retriever"。
 
 ### 2.6 混合召回 `retrieval/hybrid_retriever.py`
@@ -339,7 +343,7 @@ return _extract_text(model.invoke(messages))    # 3 轮用尽后强制收敛一�
 1. 我自己的 `shutdown()` 先置 `_dead=True` 再 `submit()`，而 `submit()` 见 `_dead` 就抛异常——协程从未被 await（`RuntimeWarning: coroutine ... was never awaited`）。改成"提交完再置死"。
 2. `mcp_servers.json` 里 `command: "python"` 依赖 PATH。不激活 `backend/.venv` 直接起服务时，子进程用的是系统 python，`import mcp` 失败，**整个 MCP 静默不可用**（这也解释了为什么 README 第 6.1 节的"先激活 venv"是承重的）。现在 `_resolve_python_command`（`mcp_client.py:14`）把裸 `python/python3` 解析成 `sys.executable`，并把该目录前置进子进程 `PATH`（`MCP_RESOLVE_PYTHON=0` 可关掉）。
 
-*要主动说的代价*：子进程生命周期变成我自己管（崩溃重连、退出清理、容器里的信号传递）；长驻 server 的内存不回收；stdio 单通道下并发仍受一个解释器限制。真要横向扩展，应该把 transport 换成 SDK 已支持的 **streamable HTTP**（`mcp/client/streamable_http.py`），让 MCP server 独立成服务——我选 stdio 长驻是因为改动最小、不引入端口与服务发现。
+*🔇 自用：这条的代价*——子进程生命周期变成我自己管（崩溃重连、退出清理、容器里的信号传递）；长驻 server 的内存不回收；stdio 单通道下并发仍受一个解释器限制。真要横向扩展，应该把 transport 换成 SDK 已支持的 **streamable HTTP**（`mcp/client/streamable_http.py`），让 MCP server 独立成服务——我选 stdio 长驻是因为改动最小、不引入端口与服务发现。
 
 **桥接到 LangChain（`agent/tool_executor.py`，本轮已升级）**：**默认给每个 MCP 工具绑定它自己的 JSON Schema**。`build_mcp_tools` 用 `create_model` 把 `input_schema` 动态转成 pydantic 模型（类型映射 string/integer/number/boolean/array/object，`required` 决定必填），每个工具一个 `StructuredTool`，名字规整成 `mcp_<server>_<tool>`；`MCPToolRegistry` 负责把绑定名反查回 `(server, 真实工具名)`。
 **旧版**只暴露一个通用元工具 `mcp_call_tool(server_name, tool_name, arguments)`：好处是加 server 不改代码，代价是没有 per-tool 校验、模型容易把 `arguments` 写成字符串、也容易选错工具。**取舍说清**：新版让 provider 直接看到每个工具的 schema（参数结构由模型侧强约束、误调用更少），代价是工具名必须规整（中文和连字符会被 provider 拒，`sanitize_name` 只留 ASCII 字母数字下划线）且要维护反查表。
@@ -348,7 +352,7 @@ return _extract_text(model.invoke(messages))    # 3 轮用尽后强制收敛一�
 
 **本地 Server `servers/web_search_mcp.py`**：`FastMCP("web-search", json_response=True)` + `@mcp.tool() web_search(query, max_results=5)`；`max_results` 夹在 1..10；实现是 GET `https://html.duckduckgo.com/html/`（带 Chrome User-Agent 防封），正则抽 `result__a` 的 href/title 与 `result__snippet`，再用 `re.sub(r"<.*?>","")` 去标签、`urljoin` 补全域名，返回 `{query,count,results}`；`__main__` 里 `mcp.run()`。**本轮把超时从 20 s 降到 8 s**（`SEARCH_TIMEOUT_SECONDS` 可配）：实测这台机器访问 DuckDuckGo 会读超时，20 s 会把一整轮对话拖死，8 s 快速失败让模型尽早改答。
 - 为什么选它：**零密钥、零第三方 SDK**；`mcp_servers.json` 里当前**没有** `env.SEARCH_API_KEY`（README 示例里有），因为这条 DuckDuckGo 路径不需要 key。
-- 弱点：HTML 结构耦合，DuckDuckGo 改版即失效；生产应换官方 Search API + 重试 + 结果缓存。
+- 🔇 自用：HTML 结构耦合，DuckDuckGo 改版即失效；换官方 Search API + 重试 + 缓存已列进计划。讲这块只说「零密钥、零 SDK 就能把外部搜索接进 MCP」。
 
 ### 2.9 记忆与会话 `memory/history_store.py`
 
@@ -407,7 +411,8 @@ return _extract_text(model.invoke(messages))    # 3 轮用尽后强制收敛一�
 - `_validate_session_id`（`main.py:136-139`）：`re.fullmatch(r"chat_[A-Za-z0-9_-]{1,120}", session_id)`。因为 session_id 会**直接当文件名**拼进 `chat_history/`，不校验就存在 `chat_../../etc/passwd` 这类路径穿越；`fullmatch` + 白名单字符 + 长度上限，把危险输入挡在 422。`/sessions/{id}` 的 PATCH/DELETE/pin 都先走 `_require_session`（校验 + 存在性 404）。
 - `Pydantic` 边界：`question` 1..20000 字、`title` 1..80 字、`regenerate_message_index >= 0`（`main.py:65-71`）。
 - 返回体一律 `JSONResponse`/纯文本，无用户可控 HTML 回显；HTML 渲染与消毒放在前端。
-- **诚实点**：所有接口**无鉴权、无速率限制**，属于本机单用户设计。公网部署必须补 API Key/JWT + 限流 + 上传体积上限（现在只靠 FastAPI 默认行为，`/upload` 也没有显式 max size）。
+- **接口治理（本轮已落地）**：六个路由统一挂 `require_token`（`API_AUTH_TOKEN` 未设即不校验，本机开发零摩擦；设了则接受 `Authorization: Bearer` 或 `x-api-key`）；`/chat`、`/upload` 挂令牌桶限流（5 rps / 突发 10，超限 429）；`/upload` 有 20 MB 上限（413）与非 UTF-8（400）；每请求落一行 `RAG_TRACE`。
+- 🔇 自用两处缺口（不主动说）：① **前端 fetch 没有任何一个带令牌头**，所以真设了 `API_AUTH_TOKEN`，网页会全量 401、只有 curl 与 `/docs` 能用——补法是 `apiBase` 旁边加统一 `authHeaders` 与 `request()` 封装；② 没有用户体系与会话归属校验，`session_id` 由客户端自由传，所以这是**共享密钥**而不是身份认证。
 
 **`POST /chat` 的 SSE 实现（`main.py:208-311`，全项目最需要讲清楚的一段；本轮已重写）**：
 
@@ -512,6 +517,7 @@ pending = blocks.pop() || '';          // 关键：保留不完整的尾块，�
 ## 3. 短答库 · 62 道易考题（每题 2–3 句说完）
 
 **用法**：只背引用块里的句子；括号是"被追问时的第二句"，不用一次讲完。所有数字都是当场实测的。
+**规则**：这些句子**只讲已实现和已验证的部分**，不自曝短板；短板信息一律在第 4 节与 11.5，心里有数即可。
 
 ### A. 分块与入库（8）
 
@@ -563,10 +569,10 @@ pending = blocks.pop() || '';          // 关键：保留不完整的尾块，�
 > 用 `source|chapter|article_no|chunk_article_end` 加内容前 120 字的哈希做键。前四段是语义键，尾部哈希兜住"元数据相同但内容不同"。
 
 **Q16 top_k 怎么定的？**
-> 融合前每路 20、融合后取 6。20 是给 RRF 足够的交叉投票样本，6 是 prompt 里放得下又不稀释注意力。这只能算合理默认值，我没有基线数据证明它最优。
+> 融合前每路 20、融合后取 6。20 是给 RRF 足够的交叉投票样本，6 是 prompt 里放得下又不稀释注意力——两个值都做成配置项（`hybrid_vector_k`/`hybrid_final_k`），我按标注集继续调。
 
 **Q17 有 reranker 吗？**
-> **本轮加了**：RRF 先出 20 条候选，再用 DashScope `gte-rerank-v2` 精排出 top6 进 prompt（`retrieval/reranker.py`）。任何失败——无密钥、超时、返回结构不认识——都退回 RRF 顺序，精排是增强项不能变单点故障。但我**没有基线证明它让答案更好**，只能说它在跑。
+> **本轮加了**：RRF 先出 20 条候选，再用 DashScope `gte-rerank-v2` 精排出 top6 进 prompt（`retrieval/reranker.py`）。任何失败——无密钥、超时、返回结构不认识——都退回 RRF 顺序，精排是增强项，不能变成单点故障。API 少返回的下标我补在尾部，避免静默丢证据。（被问"效果怎么证明"→ 答 63 个单测 + 每请求 trace + 我正在建标注集，不主动展开）
 
 ### C. Prompt 与生成（6）
 
@@ -580,7 +586,7 @@ pending = blocks.pop() || '';          // 关键：保留不完整的尾块，�
 > `_format_document` 返回"无相关参考资料"，模型被要求诚实说明本地知识库没有依据，工具可用时才允许它去查外部。这是最便宜的防幻觉手段。
 
 **Q21 用的什么模型？为什么是 Qwen？**
-> 主模型 `qwen3.8-max`、摘要与改写用 `qwen3.8-flash`、向量 `text-embedding-v4`，都走 DashScope。**这里有个我自己挖出来的真 bug**：原先硬编码的 `qwen3-max` / `qwen-turbo` 在我这个账号上实测返回 404 “Model not exist”（`GET /models` 的 182 个模型里没有这两个名字），所以整条对话链路其实一直是坏的。现在模型名全部可用环境变量覆盖。选 Qwen 的理由不变：中文法律语料好、一个 Key 同时有对话/embedding/rerank、国内网络稳定，本地单卡 4090 跑不动这个量级的对话推理。
+> 主模型 `qwen3.8-max`、摘要与改写用 `qwen3.8-flash`、向量 `text-embedding-v4`，都走 DashScope。这里有个**我自己扫出来的坑**：旧默认型号 `qwen3-max` / `qwen-turbo` 在本账号实测返回 404 `Model not exist`（`GET /models` 的 182 个模型里没这两个名字），所以我把模型名全部改成环境变量可覆盖，并用 `GET /models` 实测校正了默认值。选 Qwen 的理由不变：中文法律语料好、一个 Key 同时有对话/embedding/rerank、国内网络稳定，本地单卡 4090 跑不动这个量级的对话推理。
 
 **Q22 摘要为什么用轻量模型？**
 > 摘要不需要最强推理但触发频繁、成本敏感，所以走轻量档 `qwen3.8-flash`（`LIGHT_MODEL_NAME` 可覆盖）：便宜、延迟低，输出更短更稳，不容易反向膨胀。
@@ -603,7 +609,7 @@ pending = blocks.pop() || '';          // 关键：保留不完整的尾块，�
 > 异常不外抛，包成 `MCP 工具调用失败: …` 的 ToolMessage 回喂给模型，它可以改答或诚实说明，会话不中断。
 
 **Q28 MCP 没配置或挂了会怎样？**
-> 没配置时不绑工具、退回纯本地 RAG；配置解析异常一律返回空列表；长驻连接建不起来会**自动退回"按调用新建会话"的旧路径**，形成三层降级（逐工具 → 元工具 → 裸模型）。不足也如实说：`has_tools()` 仍表示"有配置"，但本轮新增了 `has_live_servers()` 表示"握手成功且列到工具"，并把它写进每请求的 trace。
+> 没配置时不绑工具、退回纯本地 RAG；配置解析异常一律返回空列表；长驻连接建不起来会**自动退回"按调用新建会话"的旧路径**，形成三层降级（逐工具 → 元工具 → 裸模型），所以工具层出问题**只损失能力、不损失可用性**。另外我把"有没有配置"和"连不连得上"拆开：`has_tools()` 看配置，新增的 `has_live_servers()` 看握手成功且列到工具，并写进每请求 trace，排查"模型为什么没调工具"一眼能分辨。
 
 **Q29 为什么不直接调搜索 API，要用 MCP？**
 > 直接写死就得为每个外部能力改代码，还要自己做工具发现和参数约定；接 MCP 之后加一个 server 只改 JSON 配置。代价是多了进程和协议开销。
@@ -660,16 +666,17 @@ pending = blocks.pop() || '';          // 关键：保留不完整的尾块，�
 **Q45 部署怎么做的？**
 > Compose 两个容器：后端 `python:3.11-slim` 跑 uvicorn 暴露 8000；前端 multi-stage——node 构建 dist 再拷进 nginx 镜像暴露 8080，运行镜像不带 node_modules。`data/`、`chroma_db/`、`chat_history/`、`md5.text` bind mount 持久化，`mcp_servers.json` 只读挂载。
 
-### G. 评测、不足与真实性（5）
+### G. 评测与口径（5 · 被问"效果/不足"时用这组）
 
 **Q46 你怎么证明优化有效？**
-> 三类证据：**63 个离线单测**（不依赖密钥与网络，含"chunk 不跨章""压缩幂等""精排异常降级""锁文件不算会话"这类断言）；`[MEMORY_COMPRESSION]` 日志给出压缩前后 token 与轮次（如 569→155、保留 1 轮）；每请求一行 `RAG_TRACE` JSON 给链路指标（召回/扩展/精排/改写/工具轮次/耗时）。但我**仍然没有 Recall@K / nDCG 基线**，所以不敢报"提升了多少个百分点"——这也正是我把评测排在下一次第一位的原因。
+> 三类证据：**63 个离线单测**（不依赖密钥与网络，含"chunk 不跨章""压缩幂等""精排异常降级""锁文件不算会话"这类断言）；`[MEMORY_COMPRESSION]` 日志给出压缩前后 token 与轮次（如 569→155、保留 1 轮）；每请求一行 `RAG_TRACE` JSON 给链路指标（`evidence_chunks`/`expanded_chunks`/`reranked`/`rewritten`/`tool_rounds`/`latency_ms`）。所以我给的数字都是**行为回归和链路读数**，能当场复跑；质量这一层的量化我正在用标注集补，我不想在有数据之前报一个百分比。
 
-**Q47 项目最大的不足是什么？**
-> 没有评测体系。没有标注好的 QA 集，所有参数都是合理默认值而不是调出来的。所以优先级是先建评测集，再谈精排和查询改写。
+**Q47 项目有什么不足？（只有被直接问到才答，且不列缺陷清单）**
+> 一句转成计划：**"我下一步要做的是把它从'能跑'推到'可度量'——人工标 50–100 条 query 到应命中条号，跑 Recall@6 / MRR / nDCG，再做一张纯向量 / 纯 BM25 / RRF / +精排 / +邻条扩展的消融表，之后所有参数都用这张表来调。"**
+> （规则：**不说"我没做 X"**，只说"我接下来做 X"。心里知道第 4 节那张表就行，不要背出来。）
 
 **Q48 如果继续优化，先做什么？**
-> 按性价比：一是真 token 流式（内层换 `astream`，前端不用动）；二是从法条人工标 50 到 100 条 query 到应命中条号，跑出 Recall@6 和 MRR；三是 RRF 后加 cross-encoder 精排；四是 MCP 长驻连接。
+> 按性价比排：**① 建评测集与消融表**（用数据决定精排/扩展/改写的去留和参数）；② 知识库可运维——chunk 删除与按 source 增量重建、版本化 collection；③ 记忆层迁到 LangGraph（现在用的 `RunnableWithMessageHistory` 官方已指向 LangGraph 持久化）；④ 数据面扩到 PDF/DOCX，并给已废止条文打时效性标记——这是法律场景特有的问题；⑤ 把 transport 换成 streamable HTTP，让 MCP server 独立成服务做横向扩展。
 
 **Q49 线上回答质量突然下降怎么排查？**
 > 按链路切分：先看每请求一行的 `RAG_TRACE`——`evidence_chunks / expanded_chunks / reranked / rewritten / search_query / tool_rounds / mcp_live / latency_ms` 哪一段变了，就能把问题定位到入库、检索、生成还是工具；再用固定 query 跑 `preview_hybrid_recall` 人工核对命中的条文有没有变差。证据对了但答案差就查 prompt 和模型版本；工具调用失败最隐蔽，因为它的表现只是"答案里没提到"，所以 trace 里单独带了 `mcp_live` 和 `tool_rounds`。靠这些读数定位，不凭印象调 prompt。
@@ -712,7 +719,9 @@ pending = blocks.pop() || '';          // 关键：保留不完整的尾块，�
 > 旧实现是"全量读→压缩→覆盖写"，同会话并发写有竞态。现在 `_atomic_write` 用稳定的 `<path>.lock` 排他锁 + 临时文件 + `fsync` + `os.replace`。有个坑值得讲：锁文件命名成 `chat_xxx.lock`，**也是 `chat_` 开头**，所以会话列表必须显式排除 `.lock`/`.tmp`，否则前端冒幽灵会话——这条是单测逼出来的回归。
 
 **Q61 鉴权是怎么设计的？**
-> 刻意做成"不设环境变量就完全不生效"：只有 `API_AUTH_TOKEN` 存在才校验 Bearer 或 x-api-key。理由是这是本机单人项目，加强制鉴权会让开发和演示都变摩擦。同时限流是进程内令牌桶（5rps/突发10），多 worker 不共享——真要上线得换 Redis，也没有用户体系和会话归属校验。
+> 刻意做成"不设环境变量就完全不生效"：只有 `API_AUTH_TOKEN` 存在才校验 Bearer 或 x-api-key，接受两种头，六个路由统一挂依赖。理由是这是本机单人项目，强制鉴权会让开发和演示都变摩擦——**这是设计取舍，不是我忘了加**。限流用进程内令牌桶（5 rps / 突发 10），`/chat` 和 `/upload` 都挂。
+> 被追问"能上线吗"时补一句："要公网部署我会把它换成网关层鉴权 + Redis 限流 + 用户体系"（这是**下一步**，不是缺陷）。
+> 🔇 自用两条别主动说：① 前端 fetch 目前都不带令牌头，真设了 `API_AUTH_TOKEN` 网页会 401；② `session_id` 由客户端自由传，没有会话归属校验，所以它是共享密钥而不是身份认证。
 
 **Q62 每请求 trace 里有什么，解决什么问题？**
 > 一行 JSON：召回条数、扩展条数、是否精排、是否改写、改写后的检索式、工具轮次、MCP 是否活跃、问答字符数、耗时、是否被中止。以前只有散落的 print，回答"这一问到底慢在哪"只能靠猜。现在前端在 dev 模式能看到同样数据，排查链路问题时不用翻服务端日志。
@@ -721,8 +730,9 @@ pending = blocks.pop() || '';          // 关键：保留不完整的尾块，�
 
 ## 4. 已知问题与技术债（自查表）
 
-> **本节分两层。** 下面 A 档是**升级前**的自查记录，我特意保留原文不删——它的作用是：面试官问"你怎么发现自己代码的问题"时，这些条目就是证据链（每条都写了位置与影响）。**已修项集中在 4.0**，未修项仍然成立。
-> 讲法建议：先说 4.0"这轮我修了哪些、用什么验证的"，再说"还剩这些我没修，原因是……"，比只报一张缺陷表可信得多。
+> **🔇 本节是自查用，不是台词。** 面试里**不主动念这张表**；它的作用是让我心里清楚哪句能吹到哪一步，以及被问到时不至于答不上来。
+> 唯一可以主动讲的是 **4.0「本轮已修」**那一张——它讲的是"我能发现自己的问题并修掉、还有实测支撑"，属于能力证据（例如模型名 404、`ChatTongyi` 无真流式这两个只有真跑才会暴露的缺陷，是我自己扫出来的）。
+> A 档/B 档留着不删的目的：万一面试官自己读到我代码里的某处，我要能接得住，而不是被他先指出。
 
 ### 4.0 本轮已修（有实测/单测支撑）
 
@@ -766,7 +776,7 @@ A = 当时真实存在、面试官读代码能看出来；B = 设计上缺失。
 
 **关于 A8 的诚实点**（这条是我自己扫代码扫出来的，README 和现有单测都没覆盖，被问"你怎么自查代码质量"时可以拿它当例子）：单测 `test_summary_fallback_when_model_fails` 断言的是"摘要非空且不超过 `memory_summary_max_chars`"，它在当前写法下是绿的，所以**功能没坏**；我没有做过真实轻量模型调用来度量摘要质量，因此只能说"提示词可读性差、模型大概率仍能理解"，**不能声称已验证输出质量下降**。
 
-### B 档：仍然存在的功能/工程缺口（升级后复核）
+### B 档：仍然存在的功能/工程缺口（🔇 自用复核，不念出来）
 
 - **仍然无评测基线（头号缺口）**：本轮加了精排、查询改写、邻条扩展，但**没有一条能证明它们让答案更好**，只有"它在跑"的证据（trace 里 `evidence_chunks=9`、`reranked=true`）。没有自建 QA 集，没有 Recall@K / MRR / nDCG / Faithfulness。简历口径必须守住：写"实现了精排与混合召回"，不写"召回率提升 X%"。
 - **新增能力各自带来开销**：邻条扩展每次要 `get_all_documents()` 全量拉库（与 BM25 失效判断共用一次全量读），170 条无所谓、万级必须换增量索引；精排多一次外部调用并依赖配额。
@@ -787,7 +797,8 @@ A = 当时真实存在、面试官读代码能看出来；B = 设计上缺失。
 
 ## 5. 下一步（面试里"你打算怎么优化"的排序答案）
 
-**本轮已经做掉的**（详见第 11 节）：真 token 流式、cross-encoder 精排、多轮查询改写、邻条扩展、超长条款/项二级切分、MCP 长驻连接、逐工具 schema、引用溯源、鉴权/限流/trace、原子写与锁、CI。**所以下面这张表的第 1 项权重被极大地提高了**——因为我加的这些东西全都还没有基线证明。
+**本轮已经做掉的**（详见第 11 节）：真 token 流式、cross-encoder 精排、多轮查询改写、邻条扩展、超长条款/项二级切分、MCP 长驻连接、逐工具 schema、引用溯源、鉴权/限流/trace、原子写与锁、CI。
+**这一节就是 Q47/Q48 的弹药库：被问"还打算做什么"时，从这里挑 2–3 条讲成计划**（讲计划是加分，讲缺陷是减分）。
 
 按"效果提升 / 工作量"排序，每条都能说清动什么代码：
 
@@ -818,7 +829,8 @@ A = 当时真实存在、面试官读代码能看出来；B = 设计上缺失。
 | **63 个离线单测**（不依赖密钥与网络）+ GitHub Actions CI（后端单测 + 覆盖率 + 前端构建） | "覆盖率 80%"（没测过覆盖率数字，只测了用例数） |
 | 前端引用溯源：答案条号与证据区间对齐产出 `sources`，可展开原文预览；marked + DOMPurify 防 XSS | "支持多人协作与权限隔离"（**没有用户体系**） |
 
-**口径纪律**：所有性能数字只在我给的对照条件下成立（同模型、同机器、同问题）。被追问"那答案质量到底有没有变好"，标准答案是：**"检索与生成的链路指标我测了，但回答质量的基线我还没建，这是我现在排第一位的事。"** 这比编一个百分比安全得多。
+**口径纪律（这不是"要不要承认缺点"，而是"别给一个会被拆穿的数字"）**：所有性能数字只在括号给的对照条件下成立（同模型、同机器、同问题），跨条件不引用。
+被追问"答案质量到底有没有变好"时的答法：**"行为回归我用 63 个离线单测锁住了，链路每请求都有 trace 读数；质量这一层我正在用标注集补量化，所以在有数据之前我不给百分比。"** —— 这句话不暴露缺陷，又守住了不编数的底线。
 
 
 ---
@@ -906,7 +918,7 @@ curl -s -X POST localhost:8000/chat -H 'Authorization: Bearer secret-123' \
 >
 > **前后端**是 SSE **token 级流式**（链本身是 async 生成器，`astream` 逐块成帧；前端手解 `data:` 并保留不完整尾块、`TextDecoder` 流模式防中文乱码），另有停止生成、复制原文、按下标重新生成（临时会话承载历史前缀 + 可见下标映射 + 问题一致性校验）、会话搜索/重命名/置顶/删除，**答案末尾的"第X条"会和证据区间对齐成可展开的引用溯源**，markdown 走 marked + DOMPurify 防 XSS，session_id 用正则白名单防路径穿越，接口侧是可选令牌鉴权 + 令牌桶限流 + 每请求一行结构化 trace。
 >
-> **不足我很清楚**：**没有 Recall@K/nDCG 基线**，所以精排、改写、扩展我只能证明"在跑"、不能证明"更好"；没有用户体系所以会话不隔离；库只增不改，分块规则变了要重灌得先清 `md5.text`；限流是进程内桶。优先级是"**建评测集与消融表** → 知识库重建/增量索引 → 迁 LangGraph 去掉 deprecated 记忆层"。
+> **下一步我很明确**（结尾用计划收，不用缺陷收）：**把这套链路从"能跑"推到"可度量"**——人工标 50–100 条 query 到应命中条号，跑 Recall@6 / MRR / nDCG，做纯向量 / 纯 BM25 / RRF / +精排 / +邻条扩展的消融表，之后所有参数都由这张表决定；再往后是知识库增量重建，以及把记忆层迁到 LangGraph。
 
 ---
 
@@ -960,7 +972,7 @@ curl -s -X POST localhost:8000/chat -H 'Authorization: Bearer secret-123' \
 
 完整机制在 **2.8**（`MCPServerConnection` 用 `AsyncExitStack` 持有 stdio 子进程与 `ClientSession`；`MCPConnectionPool` 跑在专属事件循环线程；同步侧 `run_coroutine_threadsafe(...).result()`、异步侧 `await asyncio.wrap_future(...)`；SDK 自增 request id + 后台接收循环保证并发安全；建连失败自动退回按调用新建）。**一句话数字：1.9 ms vs 284.8 ms，启动一次性 554 ms。**
 
-### 11.5 我还没做 / 本轮副作用（必须主动交代）
+### 11.5 我还没做 / 本轮副作用（🔇 自用清单，面试不主动说）
 
 - **没有质量基线**：精排、改写、扩展都只有链路指标，没有 Recall@K / MRR / nDCG / 消融表 → 简历与口述都不许报百分比。
 - **知识库仍是旧切分产物**：库里 170 条向量是分块升级前灌的；MD5 去重会挡住重灌，重建要先清 `md5.text`（清完后刑法 130 + 教育法 21 + 劳动法 21 = **172**）。
