@@ -10,7 +10,7 @@
 > 被直接问"有什么不足/还想要做什么"时，用第 5 节的**下一步计划**答（谈未来、不谈缺陷），见 Q47。
 >
 > **⚠️ 2026-10-27 本轮已落地一批升级**（算法层精排/改写/邻条扩展、生成层真 token 流式与逐工具 schema、工程层 MCP 长驻连接与鉴权限流 trace）。
-> **先读第 11 节**（每项的改动位置与实测前后数字）和**第 12 节**（端到端职责表 + 一次提问的 27 步调用顺序）；本文件其余小节里凡与这两节冲突的描述，都以这两节为准（旧描述我在对应处标了「已升级」）。
+> **先读第 11 节**（每项的改动位置与实测前后数字）和**第 12 节**（端到端职责表 + 一次提问的 27 步调用顺序）和**第 13 节**（55 组三层追问库）。本文件其余小节里凡与这些节冲突的描述，都以这两节为准（旧描述我在对应处标了「已升级」）。
 
 ---
 
@@ -22,7 +22,7 @@
 链路是四段：
 
 1. **入库**：法律 TXT 先做噪声预处理（切目录、去重复法名），再按"条"为最小单位做结构化解析，按"编/章/节"分组贪心合并成 ≤600 字的 chunk（超长条再按款/项二级切分），带 11 个法律层级元数据写入 Chroma；MD5 全文去重，DashScope embedding 有单批 10 条上限所以分批写。
-2. **检索**：向量 top20 与 BM25 top20（字符级分词，索引常驻内存、按**内容指纹**失效）并行召回，RRF(k=60) 融合出 20 条候选，再过 `gte-rerank-v2` 精排出 top6、按条号做同章节邻条扩展，带元数据拼进 system prompt。
+2. **检索**：向量 top20 与 BM25 top20（字符级分词，索引常驻内存、按**内容指纹**失效）**依次召回后**用 RRF(k=60) 融合出 20 条候选，再过 `gte-rerank-v2` 精排出 top6、按条号做同章节邻条扩展，带元数据拼进 system prompt。
 3. **生成**：qwen3.8-max 做主模型，走 DashScope 的 OpenAI 兼容端点做 **token 级流式**；MCP 工具按"逐工具真实 JSON Schema"绑定（不再是单个元工具），模型自己决定"本地证据够不够、要不要联网"，最多 3 轮工具循环后强制收敛；答案生成后再从文本里对齐出被引用的条号，作为 `sources` 事件回给前端。
 4. **记忆**：会话历史落本地 JSON（原子写 + `.lock` 互斥），每次写入前跑三层压缩——按用户发言切轮次、保留最近 3 轮、超过 5 轮把旧轮交给轻量模型做增量摘要、最后按 4000 token 预算裁剪最旧轮。摘要对模型可见、对 UI 不可见。
 
@@ -247,7 +247,7 @@ Vue App.vue ──POST /chat {question, session_id}──▶ api/main.py
 `retrieval/neighbor_expansion.py`，挂在 `hybrid_retriever.py:137`。做法是：命中的 chunk 用分块期就写好的 `article_no`/`chunk_article_end` 定位自己在 **(同一 source + 同一章 + 同一节)** 里的位置，再按条号顺序取前后各 `neighbor_articles_per_side=1` 个 chunk 补进来。
 
 - 条号是中文数字，所以有 `cn_number_to_int`（"第二百十三条"→213）；解析不出来就不参与排序，绝不乱插。
-- **总字符预算 `evidence_max_chars=4000`**：扩展只能在不撑爆 prompt 的前提下发生，装不下就不扩。
+- **总字符预算 `evidence_max_chars=4000`**：预算从命中块的总字数起算，逐个邻居累加；**装不下的那个邻居跳过**，不是整体中止——扩展是「能补几个补几个」。
 - 补进来的 chunk 打 `expanded=True`，`_format_document` 会标注"（相邻条文自动补齐）"，前端引用条上也能看出来。
 - 实测这条问题：一次真实提问里 RRF+精排出 6 条，扩展后 **9 条证据（+3）**，答案里出现"第二十五条/第二十八条/第九十八条…"等可核对条号。
 - 严格不跨节是刻意的：跨节扩展等于把别的法律段落塞进同一段证据，比不扩更糟。
@@ -273,7 +273,7 @@ Vue App.vue ──POST /chat {question, session_id}──▶ api/main.py
 **System Prompt（`rag_service.py:94-111`）五段式**：
 1. 角色：「拥有多年实务经验的**劳动法与教育法专业助手**，可在需要时调用外部 MCP 工具」。
 2. 输出结构（写死 4 个带 emoji 的小节）：`### ⚖️ 初步判定` / `### 🔍 深度分析` / `### ⚠️ 风险预警与待核实点` / `### 📜 免责声明`。前端 markdown 渲染正好吃这套。
-3. 规则 5 条：优先本地证据、工具调用最小化、无工具时诚实承认、**严格禁止编造法条/数据/查询结果**、保持专业与同理心。
+3. 规则 **6 条**：优先本地证据、引用本地条文必须写具体条号（例「第X条」）、工具调用最小化、无工具时诚实说明、**严格禁止编造法条/数据/查询结果**、保持专业与同理心。
 4. `【本地检索证据】` + `_format_document(docs)`。
 5. `【可用外部 MCP 工具】` + 工具目录文本（名称、描述、JSON Schema 入参）。
 
@@ -287,7 +287,7 @@ for round_idx in range(3):
     tool_calls = _parse_tool_call(response)
     if not tool_calls: return _extract_text(response)
     messages.append(response)
-    for call in tool_calls:                     # 一轮可并行多个调用
+    for call in tool_calls:                     # 一轮多个调用：逐个 await（顺序执行，不是并发）
         result = mcp_executor.execute(server_name, tool_name or call.name, arguments)
         messages.append(ToolMessage(result, tool_call_id=call_id))
 return _extract_text(model.invoke(messages))    # 3 轮用尽后强制收敛一次
@@ -421,7 +421,7 @@ return _extract_text(model.invoke(messages))    # 3 轮用尽后强制收敛一�
 3. 事件类型现在是 6 类：`session` / 无名 `data`（文本增量）/ **`sources`（引用溯源）** / **`trace`（本次链路指标）** / `error` / `done`。`sources` 载荷是 `{cited:[{article,source,chapter,section,evidence_index,expanded,preview}], references:[...]}`；`trace` 载荷是 `{session_id, question_chars, answer_chars, latency_ms, aborted, search_query, rewritten, evidence_chunks, expanded_chunks, reranked, tool_rounds}`。响应头仍是 `Cache-Control: no-cache` + `X-Accel-Buffering: no`（后者对 SSE 是必需的，否则代理会攒着不发）。
 4. **停止生成的语义变了，要能说清**：客户端 `AbortController.abort()` → 生成器抛 `asyncio.CancelledError` → 我记录一条 `aborted=true` 的 trace 后 re-raise。因为生成器被丢弃，`RunnableWithMessageHistory` 的收尾不执行，**这一整轮问答都不会写入历史**（旧版是 worker 继续跑完、把完整答案落盘，导致"UI 显示半截、刷新后变全文"的不一致）。新语义更自洽：磁盘上只有真正交付过的对话。代价是停止时已生成的部分文本会丢失，且用户的这一问也不留痕。
 5. `sources`/`trace` **不会进历史消息**：它们走的是我在输入字典里传进去的可变 sink（`sources_sink` / `metrics_sink`），探针验证过 `RunnableWithMessageHistory` 不会复制这个 dict，而写入历史的仍是拼接后的纯文本 AI 消息。这样既不打断文本流，也不会让溯源 JSON 污染下一轮的模型上下文。
-6. 异常兜底：链内异常 → `event: error`，对外统一文案"回答生成失败，请检查服务配置后重试"，堆栈只进 logger；外层再兜一层，保证客户端总能拿到一个终止事件。`finally` 里删除重新生成用的一次性临时会话。
+6. 异常兜底：链内异常 → `event: error`，**这一帧的文案固定**为"回答生成失败，请检查服务配置后重试"，堆栈只进 logger；注意这个分支**不再补 `done` 帧**，前端靠流自然结束收尾。HTTP 层是另一套：4xx 逐个给中文 detail（422/415/413/400/401/409/429），只有 5xx 兜底成通用文案；外层再兜一层，保证客户端总能拿到一个终止事件。`finally` 里删除重新生成用的一次性临时会话。
 
 **访问控制与可观测性（本轮新增）**：
 - `require_token`（`main.py:107`）：只有设了环境变量 `API_AUTH_TOKEN` 才生效，接受 `Authorization: Bearer <token>` 或 `x-api-key`；未设置时全部放行，**保持本机开发零摩擦**（这是刻意的行为兼容设计，不是我忘了加鉴权）。
@@ -518,6 +518,7 @@ pending = blocks.pop() || '';          // 关键：保留不完整的尾块，�
 
 **用法**：只背引用块里的句子；括号是"被追问时的第二句"，不用一次讲完。所有数字都是当场实测的。
 **规则**：这些句子**只讲已实现和已验证的部分**，不自曝短板；短板信息一律在第 4 节与 11.5，心里有数即可。
+**第二层追问（为什么会这样、为什么不换成另一种做法）在第 13 节，那里是 **61 组、80 个追问层**（每组都带代码锚点），被连环追问时用它。**
 
 ### A. 分块与入库（8）
 
@@ -548,7 +549,7 @@ pending = blocks.pop() || '';          // 关键：保留不完整的尾块，�
 ### B. 混合召回（9）
 
 **Q9 混合召回的具体步骤？**
-> 向量 top20 和 BM25 top20 并行召回，用统一的文档键认出同一篇，再用 RRF(k=60) 按名次融合取 top6 进 prompt。参数是 vector_k=20、bm25_k=20、final_k=6。
+> 向量 top20 和 BM25 top20 依次召回（同一协程里顺序跑，两路都是同步 I/O，我没有并发化），用统一的文档键认出同一篇，再用 RRF(k=60) 按名次融合。参数是 vector_k=20、bm25_k=20、final_k=6。
 
 **Q10 为什么不能只用语义检索？**
 > 语义检索对法条编号和精确术语不敏感，问"第二十五条"或"拘役"可能返回语义相近但错的条文；BM25 又完全不懂同义改写。两路的错法不一样，所以互补。
@@ -577,7 +578,7 @@ pending = blocks.pop() || '';          // 关键：保留不完整的尾块，�
 ### C. Prompt 与生成（6）
 
 **Q18 prompt 怎么组织的？**
-> 五段：角色设定、输出结构（初步判定/深度分析/风险预警/免责声明四个小节）、五条规则、本地检索证据、可用 MCP 工具目录；后面接历史消息和当前问题。
+> 五段：角色设定、输出结构（⚖️ 初步判定 / 🔍 深度分析 / ⚠️ 风险预警与待核实点 / 📜 免责声明四个 `###` 标题）、**六条**规则、本地检索证据、可用 MCP 工具目录；后面接历史消息和当前问题。
 
 **Q19 怎么降低幻觉？**
 > 三层：证据显式进 prompt；一条都没召回时输出"无相关参考资料"而不是空串，明确告诉模型没证据；规则里写死"严格禁止编造法条、数据或外部查询结果"，并要求末尾给免责声明。
@@ -669,7 +670,7 @@ pending = blocks.pop() || '';          // 关键：保留不完整的尾块，�
 ### G. 评测与口径（5 · 被问"效果/不足"时用这组）
 
 **Q46 你怎么证明优化有效？**
-> 三类证据：**63 个离线单测**（不依赖密钥与网络，含"chunk 不跨章""压缩幂等""精排异常降级""锁文件不算会话"这类断言）；`[MEMORY_COMPRESSION]` 日志给出压缩前后 token 与轮次（如 569→155、保留 1 轮）；每请求一行 `RAG_TRACE` JSON 给链路指标（`evidence_chunks`/`expanded_chunks`/`reranked`/`rewritten`/`tool_rounds`/`latency_ms`）。所以我给的数字都是**行为回归和链路读数**，能当场复跑；质量这一层的量化我正在用标注集补，我不想在有数据之前报一个百分比。
+> 三类证据：**63 个离线单测**（不依赖密钥与网络，含"chunk 不跨章""压缩幂等""精排异常降级""锁文件不算会话"这类断言）；`[MEMORY_COMPRESS]` 日志给出压缩前后 token 与轮次（如 569→155、保留 1 轮）；每请求一行 `RAG_TRACE` JSON 给链路指标（`evidence_chunks`/`expanded_chunks`/`reranked`/`rewritten`/`tool_rounds`/`latency_ms`）。所以我给的数字都是**行为回归和链路读数**，能当场复跑；质量这一层的量化我正在用标注集补，我不想在有数据之前报一个百分比。
 
 **Q47 项目有什么不足？（只有被直接问到才答，且不列缺陷清单）**
 > 一句转成计划：**"我下一步要做的是把它从'能跑'推到'可度量'——人工标 50–100 条 query 到应命中条号，跑 Recall@6 / MRR / nDCG，再做一张纯向量 / 纯 BM25 / RRF / +精排 / +邻条扩展的消融表，之后所有参数都用这张表来调。"**
@@ -698,7 +699,7 @@ pending = blocks.pop() || '';          // 关键：保留不完整的尾块，�
 > 无密钥、超时、HTTP 错误、返回结构不认识——四种都 `return candidates[:top_n]`，也就是保持 RRF 顺序，只打一行 `[RERANK]` 日志。我特意让精排"只能变好或不变"，不能让它成为单点故障。另外 API 少返回的下标我会补在尾部，避免静默丢证据。
 
 **Q54 邻条扩展是干什么的，为什么法律场景要做？**
-> 命中的 chunk 常常只有"第二十五条"却没有紧跟的量刑款。分块时我已经写了 `article_no` 和 `chunk_article_end`，所以能在**不重新检索**的前提下，把同一 (source, chapter, section) 里相邻的 chunk 补进来。有 4000 字总预算，装不下就不扩；严格不跨节，因为跨节扩展比不扩更糟。
+> 命中的 chunk 常常只有"第二十五条"却没有紧跟的量刑款。分块时我已经写了 `article_no` 和 `chunk_article_end`，所以能在**不重新检索**的前提下，把同一 (source, chapter, section) 里相邻的 chunk 补进来。有 4000 字总预算，从命中块总字数起算、逐个邻居累加，装不下的那个跳过而非整体放弃；作用域键是 `(source, chapter, section)`，严格不跨节——跨节扩展比不扩更糟。补进来的块打 `metadata.expanded=True`，最终列表按条号重排而不是保持命中顺序。
 
 **Q55 中文法条序号怎么比大小？**
 > 写了 `cn_number_to_int`，"第二百十三条"→213，支持十/百/千与"零"占位，也吃阿拉伯数字。一开始我把"十"同时放进数字表和倍数表，结果"十二"解析成 2——是单测抓到的，修法是先判倍数再判数字。解析不出来的 chunk 不参与排序，绝不乱插。
@@ -786,7 +787,7 @@ A = 当时真实存在、面试官读代码能看出来；B = 设计上缺失。
 - **限流是进程内内存桶**：多 worker / 多容器不共享，真要限流得换 Redis。
 - **无 PDF/DOCX 解析链路**：`pypdf`/`python-docx`/`openpyxl` 在 requirements 里但没接线；`/upload` 仍只接 UTF-8 TXT（415；本轮加了 20 MB 上限返回 413）。
 - **前端零自动化测试**：Vitest 未装，Vue 改动只有 `npm run build` 的编译期校验加手工点击。
-- **可观测性只升级了一半**：现在每请求一行 `RAG_TRACE` JSON（召回/扩展/精排/改写/工具轮次/耗时/是否中止），但仍是 stdout；`_print_debug_block`、`[MEMORY_COMPRESSION]`、`[RERANK]`、`[MCP]` 各打各的，没有统一 logger 配置、没有 trace id、没有 token 用量统计。
+- **可观测性只升级了一半**：现在每请求一行 `RAG_TRACE` JSON（召回/扩展/精排/改写/工具轮次/耗时/是否中止），但仍是 stdout；`_print_debug_block`、`[MEMORY_COMPRESS]`、`[RERANK]`、`[MCP]` 各打各的，没有统一 logger 配置、没有 trace id、没有 token 用量统计。
 - **无 chunk 删除/更新接口**：知识库只增不改；本轮分块规则变了也**没法重灌**（MD5 去重会挡），重建必须先清 `md5.text`——现存 170 条向量仍是旧切分产物。
 - **鉴权只做了服务端那一半**：`require_token` 挂在六个路由上，但前端 `App.vue` 的 fetch **没有任何一个发 `Authorization`/`x-api-key`**——所以一旦真的设置 `API_AUTH_TOKEN`，Vue 页会全量 401，只有 curl 与 `/docs` 可用。补法是在 `apiBase` 旁加统一的 `authHeaders` 与 `request()` 封装；且要说清这只是**共享密钥**，放前端就必然暴露，不能当用户身份认证（我仍然没有用户体系与会话归属校验）。
 - **无 lint / `.pre-commit`**：CI 只跑单测与前端构建。
@@ -859,7 +860,7 @@ print(len(cl),len(u),len(c),max(map(len,c)),sum(1 for x in c if len(x)>config.ch
 # 4) 库内向量数（实测 170；注意这是分块升级前灌进去的，重灌会变 172）
 python -c "import chromadb;print(chromadb.PersistentClient(path='../chroma_db').get_collection('rag').count())"
 
-# 5) 记忆压缩行为演示（看 [MEMORY_COMPRESSION] 前后 token/轮次）
+# 5) 记忆压缩行为演示（看 [MEMORY_COMPRESS] 前后 token/轮次）
 python test/validate_memory_compression.py
 
 # 6) MCP 长驻连接 vs 旧的按调用新建（实测 1.9ms vs 284.8ms，用不联网的 echo server）
@@ -910,9 +911,9 @@ curl -s -X POST localhost:8000/chat -H 'Authorization: Bearer secret-123' \
 >
 > **入库**这块是花最多心思的：法律文本不能按固定 token 切，所以我写了行级预处理（切目录、去重复法名、只保留首个法条起的正文，刑法从 59,859 字压到 58,101），再用状态机按"编/章/节/条"解析出 452 个条单元，在章节作用域内贪心合并成 130 个 chunk、上限 600 字、严格不跨章；本轮又补了超长条的**款/项二级切分**，把原来 825 字那块切到最长 600、超限 0。每个 chunk 带 11 个层级元数据。写库按 10 条一批绕开 DashScope 上限，整文做 MD5 去重，目前库里 170 个向量。这些结论都有单测和脚本能复现。
 >
-> **检索**是向量 top20 + BM25 top20 并行，BM25 用字符级分词避免中文分词歧义、索引常驻并按**内容指纹**失效，两路用 RRF(k=60) 融合出 20 条候选，再过 DashScope `gte-rerank-v2` 精排出 top6，最后按 `article_no/chunk_article_end` 做同章节**邻条扩展**。上一轮多轮对话还会先用轻量模型做一次查询改写（只影响检索式，不改用户原话）。我选 RRF 是因为两路分数量纲不可比，用名次免调权重；精排挂了会退回 RRF 顺序，不当单点故障。
+> **检索**是向量 top20 + BM25 top20 依次召回，BM25 用字符级分词避免中文分词歧义、索引常驻并按**内容指纹**失效，两路用 RRF(k=60) 融合出 20 条候选，再过 DashScope `gte-rerank-v2` 精排出 top6，最后按 `article_no/chunk_article_end` 做同章节**邻条扩展**。上一轮多轮对话还会先用轻量模型做一次查询改写（只影响检索式，不改用户原话）。我选 RRF 是因为两路分数量纲不可比，用名次免调权重；精排挂了会退回 RRF 顺序，不当单点故障。
 >
-> **生成**用 qwen3.8-max，system prompt 是"角色 + 四段输出结构 + 五条规则 + 本地证据 + 工具目录"，空证据时显式写"无相关参考资料"来压幻觉。工具侧走 MCP：MCP 的 `input_schema` 动态转成 pydantic，**逐工具真实 schema** 绑给模型，长驻 stdio 连接池复用会话；构造失败退回元工具、`bind_tools` 失败退回裸模型，三层降级。Agent 是 function-calling 循环、最多 3 轮再强制收敛，工具报错以文本回喂不中断会话。
+> **生成**用 qwen3.8-max，system prompt 是"角色 + 四段输出结构 + 六条规则 + 本地证据 + 工具目录"，空证据时显式写"无相关参考资料"来压幻觉。工具侧走 MCP：MCP 的 `input_schema` 动态转成 pydantic，**逐工具真实 schema** 绑给模型，长驻 stdio 连接池复用会话；构造失败退回元工具、`bind_tools` 失败退回裸模型，三层降级。Agent 是 function-calling 循环、最多 3 轮再强制收敛，工具报错以文本回喂不中断会话。
 >
 > **记忆**在写盘时做三层压缩：按用户发言切轮次、保留最近 3 轮、≥5 轮把旧轮交给轻量模型增量摘要（≤1500 字，失败走截断兜底）、最后按 4000 token 预算删最旧轮但不低于 1 轮；摘要对模型可见、对 UI 不可见。写盘是 `.lock` 互斥 + 临时文件 + `os.replace` 的原子写。
 >
@@ -1016,11 +1017,11 @@ curl -s -X POST localhost:8000/chat -H 'Authorization: Bearer secret-123' \
 | 11 | API 层调 `rag_service.chain.astream({input, sources_sink, metrics_sink}, session_config)` | `main.py:261-267` |
 | 12 | `RunnableWithMessageHistory` 先按 `configurable.session_id` 读历史，注入 `history` 键 | `rag_service.py:93-109` |
 | 13 | **【检索第一步】查询改写**：轻量模型按历史把"它/那条"补全成自包含检索式；失败退回原问题（`rewritten=false`） | `rag_service.py:225-252` |
-| 14 | **【检索第二步】双路并行召回**：Chroma `similarity_search` top20 + 字符级 BM25 top20；BM25 索引先比内容指纹决定复用还是重建 | `hybrid_retriever.py:115-126`、`:90-108` |
+| 14 | **【检索第二步】双路依次召回**（顺序执行，不是并发）：Chroma `similarity_search` top20 → `_ensure_bm25` 比内容指纹决定复用还是重建 → BM25 `invoke` top20 | `hybrid_retriever.py:115-126`、`:90-108` |
 | 15 | **【第三步】RRF 去重融合**：`Σ1/(60+rank)`，候选池放宽到 20 条 | `hybrid_retriever.py:28-47`、`:109-113` |
 | 16 | **【第四步】cross-encoder 精排**取 top6；无密钥/超时/结构不认识 → 原样退回 RRF 顺序 | `:128-136`、`reranker.py:67-131` |
 | 17 | **【第五步】邻条扩展**：用 `article_no/chunk_article_end` 在同 (source, chapter, section) 内补相邻 chunk，4000 字预算，严格不跨节 | `:137-141`、`rag_service.py:78-91`、`neighbor_expansion.py:87` |
-| 18 | **拼 prompt**：system = 角色 + 四段输出结构 + 五条规则 + 编号证据（带 source/chapter/article）+ MCP 工具目录；空证据写"无相关参考资料" | `rag_service.py:185-223` |
+| 18 | **拼 prompt**：system = 角色 + 四段输出结构 + 六条规则 + 编号证据（`[i] source/chapter/article` + rerank 分 + 原文片段）+ MCP 工具目录；空证据写"无相关参考资料" | `rag_service.py:185-223` |
 | 19 | **模型选择**：`has_tools()` 真则用 `tool_model`（逐工具 schema 绑定），否则裸 `chat_model`；`messages = [system] + history + [human]` | `rag_service.py:355-361`、`:161-183` |
 | 20 | **Agent 循环（≤3 轮）**：`_stream_round` 用 `model.astream()` 逐块产出 → 立刻 `yield` 给 API → API 直接转成 `data:{content}` 帧；累计块用于解析 `tool_calls` | `rag_service.py:327-338`、`:367-398`、`main.py:268-273` |
 | 21 | **有 tool_calls 才继续**：`MCPToolRegistry` 反查 `(server, 真实工具名)` → `mcp_executor.aexecute` → 池子在专属事件循环线程上跑 `ClientSession.call_tool`（`run_coroutine_threadsafe`/`wrap_future` 跨 loop）→ 结果包成 `ToolMessage` 追加进 `messages` → 回到第 20 步；**异常被吃进工具文本**，会话不断 | `rag_service.py:306-325`、`tool_executor.py:53-66`（反查表）、`mcp_client.py:345-392` |
@@ -1050,3 +1051,368 @@ curl -s -X POST localhost:8000/chat -H 'Authorization: Bearer secret-123' \
 > FastAPI 不含 RAG 逻辑，只做进出和治理：Pydantic 校验、`session_id` 正则白名单、可选令牌鉴权、令牌桶限流、SSE 首帧回权威会话 id、异常统一成 `event: error`，业务全交给 lifespan 里的进程级单例 `RagService`，链是一个 async 生成器，我在同一个事件循环上逐块转发，不再切片。
 >
 > 后端接到问题后的分派顺序是固定的：查询改写 → 双路召回（向量 20 + BM25 20）→ RRF 出 20 候选 → gte-rerank-v2 精排 top6 → 按条号做同章节邻条扩展 → 拼 system prompt 和工具目录 → function-calling 循环最多 3 轮，工具要调就走 MCP 长驻连接池、结果以 `ToolMessage` 回喂 → 无 tool_calls 或轮次用尽即收敛；同时用两个 sink 收链路指标和引用溯源，链结束后历史按三层压缩加锁原子写盘，最后把 `sources`、`trace`、`done` 三个事件补发给前端。
+
+---
+
+## 13. 三层追问库 · 61 组（开口句 → 追问 → 再追问 → 代码锚点）
+
+> 用法：`>` 是**开口第一句**；`↳` 是被追问时的第二句、第三句。**只讲做了的**；带 🔇 的是"对方自己看出来了我才接"的接招话术，绝不主动说。每条末尾是代码锚点，面试前扫一眼即可。
+
+### A. 分块与入库（8 组）
+
+**A1 「为什么不用固定长度 / RecursiveCharacterTextSplitter？」**
+> 法条是最小语义单位，"第二款"离开"第X条"就没意义，所以固定字符数切会把一条切成两半、还会把两条不同罪名拼到一起。我改成以"条"为原子单位，在编/章/节作用域内贪心合并到 600 字上限。
+> ↳ 追问「600 怎么来的」：不是我拍的终点，是 prompt 体积和覆盖条数的平衡点——平均 441 字、一个 chunk 通常装 3–8 条，top6 证据能覆盖 20 多条。
+> ↳ 再追问「为什么不按"款"切」：款不能独立成立，所以我保留整条，只在单条超限时才往款/项降一层。
+> 锚点：`ingestion/legal_chunker.py:149-230`、`legal_preprocess.py:21-95`
+
+**A2 「贪心合并怎么保证 chunk 不跨章？」**
+> 不是靠边切边判断，而是**先按 `(chapter, section)` 分组**再在组内合并，跨章在结构上就发生不了。单测里"chunk 不跨章"是直接断言。
+> ↳ 追问「章节识别错了怎么办」：识别用的是行级状态机，遇到"编"会清空章/节快照、遇到"章"清空节，所以快照永远是当前条生效的层级；解析不出层级的条目落进 `__UNKNOWN_CHAPTER__`，不会污染别的章。
+> 锚点：`legal_chunker.py:163-172`、`:85-146`
+
+**A3 「一条法条本身就超 600 字，你怎么办？」**
+> 三级降切：先找行首的（一）（二）/`(1)`/`1.` 项标记切，标记不够退到句号边界，两者都没有才按上限硬切。分片之间靠 `article_piece / article_piece_total` 关联，条号不变。
+> ↳ 追问「`article_piece` 从 0 还是 1 开始」：从 1，`total` 是分片总数，这样 prompt 里"第 2/3 片"人眼可读。
+> ↳ 再追问「那第二片丢了条标题，模型怎么知道这是第几条」：片本身可能不含标题行，但每片的 metadata 都写回同一个 `article_no`，进 prompt 时我在每行开头打 `[i] source=… article=…`，条号是跟着证据走的，不依赖正文。
+> 锚点：`legal_chunker.py:23-71`、`:218-222`、`rag_service.py:195-201`
+
+**A4 「为什么 chunk_overlap 设 0？」**
+> 法条自包含，重叠会把同一条复制进两个 chunk，直接污染 BM25 词频和 RRF 的去重键。要串上下文我用元数据区间（`article_no ~ chunk_article_end`）做邻条扩展，而不是靠文本重叠。
+> ↳ 追问「重叠不是能提升召回吗」：对连续叙事的文档是；对条文编号是负收益，因为重叠块和新块会被当成两条不同证据。
+> 锚点：`core/config.py:19-21`、`retrieval/neighbor_expansion.py:87-146`
+
+**A5 「chunk 有没有稳定唯一 id？」**
+> 现在没有——写库时我没传 `ids`，由 Chroma 自动生成，而两路召回对象里都拿不到那个 id，所以我用元数据 + 内容哈希自己造了个融合用的键（见 B2）。
+> ↳ 追问「为什么不传 ids」：可以做，`md5(source+article_no+article_piece)` 就是天然的确定性 uid；我把它排在"知识库可运维"那一步，因为它同时解决 chunk 删除和增量重建。
+> 🔇 接招：如果他指出"没 uid 你没法删 chunk"——对，全仓没有 `chroma.delete` 调用，这是我知道的边界，也是我下一步②的内容。
+> 锚点：`ingestion/ingest_service.py:12-22`、`:84-89`
+
+**A6 「MD5 去重是对哪段文本算的？」**
+> 对**预处理之后**的文本算。这样同一份文件换个文件名、多个空格不至于重复入库；预处理前的字节级差异（如 BOM）已经被归一化掉了。
+> ↳ 追问「那同一条文改一个字呢」：整文 MD5 会变，会当作新内容再灌一遍——所以我的去重是**文档级**，不是 chunk 级。
+> 🔇 接招：真要 chunk 级去重就是 uid + upsert 那条路（同 A5）。
+> 锚点：`ingest_service.py:64-70`、`check_md5`/`save_md5` `:25-40`
+
+**A7 「`create_time` 是什么？」**
+> 一次上传里 `datetime.now()` 取一次值，**同一批所有 chunk 共用**，格式 `%Y-%m-%d %H:%M:%S`。它同时是 BM25 内容指纹的一个维度。
+> ↳ 追问「为什么不是每个 chunk 各自取时间」：同一文档的 chunk 时间应该一致，指纹里我取的是 `max(create_time)`，各自取值反而引入无意义抖动。
+> 锚点：`legal_chunker.py:156`、`:213`、`hybrid_retriever.py:50-63`
+
+**A8 「入库时你清洗掉的最典型噪声是什么？」**
+> 三类：目录区（`^目\s*录$` 之类的整行）、重复出现的法名行、以及"（2018年修正）"这类括号说明行；另外我会把**首个"第X编/第X条"之前的内容整段截掉**，因为立法说明和目录里没有条文。
+> ↳ 追问「正文里出现"根据第十条规定"会不会被当成新条」：不会，我的条标题正则要求条号后**必须跟空白**（含全角空格），引用式写法没有这个格式。
+> ↳ 再追问「有没有把换行丢失的连排版条考虑进去」：有，`INLINE_ARTICLE_BREAK_PATTERN` 用负向后视把行内连排的"第X条"强行断行，再进状态机。
+> 锚点：`legal_preprocess.py:11-15`、`:30-36`、`:50-57`、`legal_chunker.py:88`
+> 🔇 接招：法名黑名单那行是写死"中华人民共和国刑法"的，换一部法要加 pattern——被问到"换个领域能用吗"时如实说这里要配。
+
+### B. 混合召回与融合（8 组）
+
+**B1 「两路是并行的吗？」**
+> 是"双路"但不是并发：`retrieve` 里先走向量、再 `_ensure_bm25` + BM25 `invoke`，同一协程顺序执行。两路的耗时大头一次是 embedding 网络调用、一次是内存里的打分，并发收益很小，我没为了并行引入额外的线程池和 Chroma 客户端线程安全的不确定性。
+> ↳ 追问「真要快你会怎么做」：向量的 query embedding 可以缓存/批量，BM25 索引常驻已经在做了；真要并发就 asyncio.gather 但得先把全量拉库换成一次共享快照。
+> 锚点：`hybrid_retriever.py:115-121`
+
+**B2 「两路结果怎么算同一个文档？」**（高频，三层都要能答）
+> 我用 `_doc_key` = `source | chapter | article_no | chunk_article_end | hash(前120字)`，RRF 时按这个键累加名次分，所以同一块被两路各命中一次不会变成两条证据，而是分数相加、排名上挤。
+> ↳ 追问「为什么不用 Chroma 的 id」：两路都拿不到。向量那路走 `as_retriever()`，只给我 `page_content` 和 `metadata`；BM25 那路我用 `_collection.get(include=["documents","metadatas"])`，**`include` 里根本没有 `ids`**。既然没有可比对的稳定标识，就只能按内容+元数据自己造确定性键。
+> ↳ 再追问「前四个元数据字段不够吗」：不够。款项切分之后一条的 3 个分片 `article_no` 和 `chunk_article_end` **完全相同**，只有正文不同——内容哈希那一项就是专门为这种情况存在的。而 `source` 是防"刑法第一条"和"劳动法第一条"被当成一个。
+> ↳ 再追问「内置 `hash()` 跨进程不稳定，你知道吗」：知道，CPython 有字符串哈希随机化。但这个键**只在单次 `retrieve()` 内部当字典 key 用**，不落盘、不进缓存、不跨请求，所以随机性不外溢；哪要做跨进程召回缓存，第一件事就是换成 `md5(...).hexdigest()`。
+> 🔇 接招：同一列表内出现重复项时我是按位置各累加的（不去重）；`doc_map` 后写覆盖，保留的是 BM25 那路的对象——两路内容和元数据同源，所以无差别。
+> 锚点：`hybrid_retriever.py:15-26`、`:28-47`、`infra/vector_store.py:22-27`、`:29-37`
+
+**B3 「为什么用名次不用分数？」**
+> 两路分数量纲不可比：向量是余弦距离，BM25 是无界词频打分，加权求和必须先归一化并调权重，两个自由参数很难在 170 条的小库上定出来。RRF 只用名次，`k=60` 给头部名次做阻尼。
+> ↳ 追问「`rrf_k=60` 什么含义」：`1/(k+rank)`，k 越大头部优势被压得越平，第 1 名和第 5 名的差距从 0.83:0.50（k=0）变成 0.0164:0.0154（k=60），所以选 60 是让"两路都上榜"比"一路第一"更有决定性。
+> ↳ 再追问「有没有可能两路都给低名次的块反而进不了前 6」：会，这正是 RRF 的性质——它偏好在两路都还不错的候选，我后面用 cross-encoder 精排来纠这一层。
+> 锚点：`hybrid_retriever.py:28-47`、`core/config.py:35-38`
+
+**B4 「中文怎么分词？为什么不装 jieba？」**
+> 字符级：只丢空白、逐字成 token。不引额外依赖，也避免"故意杀人"被切错直接丢召回；代价是词表膨胀、`k1/b` 的统计意义变弱，但对法律关键词精确匹配这种场景够用。
+> ↳ 追问「BM25 的 k1/b 还有意义吗」：有，只是语义变弱——它现在更接近字符共现强度，我靠 RRF 名次融合把它当第二投票人，不当唯一排序器。
+> ↳ 再追问「为什么不直接上 Elasticsearch/独立倒排」：170 条规模没必要；真到万级，索引层换实现只影响 `_ensure_bm25` 和 `get_all_documents` 两处，业务不动。
+> 锚点：`hybrid_retriever.py:10-12`、`:90-107`
+
+**B5 「BM25 索引什么时候重建？」**
+> 按**内容指纹**：条数 + 内容总字数 + 最新 `create_time` + 首尾文档键，四个都不变才复用常驻索引。
+> ↳ 追问「为什么不直接对全库算一个 hash」：那要遍历所有正文，我本来就在拉全量文档，指纹必须比"算全库哈希"更便宜；条数+总字数+首尾键已经能抓住"增删改"三类变动。
+> ↳ 再追问「首尾键取的是 hash 尾巴，稳定吗」：只在进程内比较，重启本来索引就是空的，所以不落盘、不影响。
+> 锚点：`hybrid_retriever.py:50-63`、`:90-107`
+
+**B6 「为什么不先做 query rewrite 再检索？」**——它已经做了，见 D 组之前
+> 顺序是 `链进入 → _rewrite_query（用历史）→ 检索 → 拼 prompt`，改写**只影响检索式，不改用户原话**：进 messages 的 HumanMessage 仍是原问题，只有喂给 retriever 的是改写后的独立问题。
+> ↳ 追问「为什么要分开」：把改写结果当用户问题写进历史，下一轮的指代会自我污染；改写失败也只退回原问题，不会让这一问没检索结果。
+> ↳ 再追问「阈值是什么」：历史 ≥2 条消息才改写，取末尾 4 条、每条截 200 字，改写产物 ≤40 字（另有 120 字的硬上限），失败打日志退回原问题。
+> 锚点：`rag_service.py:225-252`、`:347-348`、`core/config.py:93-95`
+
+**B7 「top_k 20/20、final 6 怎么定的？」**
+> 20 是给 RRF 足够的交叉投票样本，6 是 prompt 放得下又不稀释注意力；两者都是配置项，我按标注集继续调。
+> ↳ 追问「精排开着时候候选池为什么变 20」：`_pool_size()` 里 `rerank_fn` 存在就取 `max(final_k, 20)`，因为精排需要"粗排多给、精排少留"才有意义。
+> 锚点：`hybrid_retriever.py:109-113`、`core/config.py:44`
+
+**B8 「召回质量你怎么看？」**
+> 每请求一行 `RAG_TRACE` 给链路读数（`evidence_chunks`/`expanded_chunks`/`reranked`/`rewritten`），另有 `preview_hybrid_recall.py` 打印每条证据的编/章/节/条号供人工核对命中是否讲得通。
+> ↳ 追问「下一步怎么量化」：标 50–100 条 query 到应命中条号，跑 Recall@6/MRR/nDCG，再做纯向量 / 纯 BM25 / RRF / +精排 / +扩展的消融表。
+> 锚点：`api/main.py:147-151`、`rag_service.py:403-424`、`test/preview_hybrid_recall.py`
+
+### C. 精排与邻条扩展（6 组）
+
+**C1 「Bi-Encoder 和 Cross-Encoder 什么区别？」**
+> Bi-Encoder 把 query 和 doc 各自编码成向量再算距离，能预计算、能召回；Cross-Encoder 把两者拼一起过一次模型，精度高但每个候选都要算一次，只能做重排。所以我用它排 20 条，不用它扫全库。
+> 锚点：`retrieval/reranker.py:67-131`
+
+**C2 「精排在你链路里的哪一步？」**
+> 双路召回 → RRF 出 20 候选 → **精排 top6** → 邻条扩展。扩展放精排之后是刻意的：精排该看原始命中块，扩展补进来的邻居没参与打分，放前面会污染排序。
+> ↳ 追问「那扩展进来的块算分吗」：不算，它们在 `metadata.expanded=True`，prompt 行里会带"相邻条文自动补齐"，模型和引用溯源都能区分。
+> 锚点：`hybrid_retriever.py:126-141`、`neighbor_expansion.py:134`、`rag_service.py:195-201`
+
+**C3 「精排的请求体长什么样？」**
+> DashScope 原生 rerank 是嵌套结构：`model` 在顶层，`query` 和 `documents` 在 `input` 里，`top_n` 和 `return_documents` 在 `parameters` 里；我送的 `top_n` 是候选数、最后自己截 `final_k`。
+> ↳ 追问「响应解析你怎么兜」：兼容 `output.results` 和顶层 `results` 两种形状，分数优先 `relevance_score`、退到 `score`；下标越界的丢弃；**API 少返回的下标补在尾部**，绝不静默丢证据；分数写进 `metadata.rerank_score`（保留 6 位）。
+> 锚点：`reranker.py:25-34`、`:37-64`、`:84-88`、`:119-126`
+
+**C4 「精排挂了会不会让回答变差？」**
+> 四类失败——候选≤1、没有 API Key、HTTP/JSON 异常、返回不可解析——全部返回原始候选顺序，只打一行日志；超时是 10 秒。所以精排只可能变好或不变，不是单点故障。
+> ↳ 追问「怎么测」：单测里塞一个抛异常的假 rerank 函数和一个打乱顺序的假函数，分别断言"退回 RRF 顺序"和"顺序真的变了"，全程不联网。
+> 锚点：`reranker.py:76-82`、`:101-107`、`test/test_retrieval_enhancements.py:82-120`
+
+**C5 「邻条扩展为什么值得做？」**
+> 命中的 chunk 常常只有"第二十五条"却没有紧跟的量刑款；我分块时已经写了 `article_no` 和 `chunk_article_end`，所以能在**不重新检索、不调模型**的前提下把同作用域的相邻 chunk 补进来。
+> ↳ 追问「会不会越扩越差」：三重限制——作用域键 `(source, chapter, section)` 保证不跨节，4000 字预算，逐个邻居累加、装不下的那个跳过；身份判定用 `(source, article_no, chunk_article_end, len(正文))`，不会把自己或同一块补两次。
+> ↳ 再追问「为什么按条号重排而不是保持命中顺序」：法条阅读顺序比"谁先命中"更利于模型引用；命中信息已经体现在精排分数里了。
+> 锚点：`neighbor_expansion.py:61-73`、`:87-146`、`core/config.py:49-51`
+
+**C6 「中文条号怎么比大小？」**
+> `cn_number_to_int` 支持阿拉伯数字和中文数字（含"十/百/千"倍数、"零"占位），"第二百十三条"→213；表外字符（比如"万""两"或字母）直接返回 None，解析不出的 chunk 不参与排序、被排到尾部，绝不乱插。
+> ↳ 追问「为什么"十"不能同时进数字表和倍数表」：我一开始就是这么写的，"十二"解析成 2 —— 单测抓到的。查表必须先判倍数再判数字。
+> 锚点：`neighbor_expansion.py:26-52`、`test/test_retrieval_enhancements.py:38`
+
+### D. 生成、Prompt 与幻觉控制（6 组）
+
+**D1 「你的 system prompt 什么结构？」**
+> 五段：角色 + 输出结构要求（⚖️ 初步判定 / 🔍 深度分析 / ⚠️ 风险预警与待核实点 / 📜 免责声明）+ **六条规则** + 【本地检索证据】+ 【可用外部 MCP 工具】。证据每行格式是 `[i] source=… chapter=… article=…`（扩展块多一个"相邻条文自动补齐"，精排后带 `rerank=分数`），下一行接原文片段。
+> ↳ 追问「为什么要固定输出结构」：法律回答的可靠性来自可核对——先结论、再依据、再列待核实点，用户能逐条对法条；免责声明单独一段是这个领域的合规要求。
+> 锚点：`rag_service.py:204-223`、`:185-203`
+
+**D2 「空检索结果你会怎样？」**
+> 证据段写死"无相关参考资料"，不给空串。空串会让模型以为可以自由发挥，明确的"没有证据"是成本最低的压幻觉手段；同时规则里明确禁止编造法条。
+> ↳ 追问「那它还是编了怎么办」：引用溯源会把答案里点名的条号和证据区间对齐，**没对上证据的条号不会出现在 `cited`**，前端能一眼看出哪些是"有据"的；这是我这套链路真正的兜底。
+> 锚点：`rag_service.py:186-187`、`:214-219`、`citations.py:43-86`
+
+**D3 「历史消息你怎么拼进去？」**
+> `[SystemMessage(本轮证据+规则)] + history + [HumanMessage(原问题)]`。历史里的内部摘要作为 SystemMessage 存在，但它是 `history` 的一部分，不覆盖我本轮新拼的证据 system prompt。
+> ↳ 追问「摘要会不会盖住新证据」：位置不同、角色不同，摘要在最前、本轮 system 在最后；实测过长会话里条号引用仍然正确。
+> 锚点：`rag_service.py:355-359`、`history_store.py:246-252`
+
+**D4 「为什么温度设 0.2？」**
+> 法律问答要可复现、不要发挥；我把对话和轻量模型都显式设成 0.2 并做成两个独立开关，因为摘要有时候反而希望它更"照抄"。
+> ↳ 追问「temperature 有没有扫过」：还没做系统扫参，这是我评测集之后的动作。
+> 锚点：`core/config.py:68-69`、`core/llm_factory.py:42-45`
+
+**D5 「thinking 模型延迟怎么办？」**
+> 实测同一模型思考开着首内容 10427 ms、关掉 808 ms，所以默认关、`CHAT_ENABLE_THINKING=1` 能打开，通过 `extra_body` 透传。这是产品取舍不是技术限制——要深度法律分析我会开。
+> 锚点：`core/config.py:72-73`、`llm_factory.py:48-51`
+
+**D6 「模型调用失败/返回空你怎么兜？」**
+> 三级模型回退 + 强制收敛 + 固定 error 帧。模型工厂是 ChatOpenAI(compatible-mode) → `init_chat_model(tongyi)` → `ChatTongyi`，逐级 try/except；Agent 三轮用尽仍不出文本，我再要一次纯文本保证一定有面向用户的输出；链内异常 API 层发 `event: error` 固定文案。
+> ↳ 追问「第三级为什么没有 try」：对，最后一级失败就直接抛出，因为已经没有更低的档可退了——抛出后由 `event_stream` 的 except 兜成 error 帧。
+> 锚点：`llm_factory.py:29-35`、`:54-82`、`rag_service.py:390-398`、`api/main.py:311-313`
+
+### E. Agent 与 MCP（8 组）
+
+**E1 「你的 Agent 是 ReAct 吗？」**
+> 不是，是 function-calling 工具循环：模型直接给 `tool_calls`，没有显式 Thought/Observation 文本协议，也没用 LangGraph。最多 3 轮，之后强制收敛一次。
+> 锚点：`rag_service.py:340-398`
+
+**E2 「工具怎么暴露给模型？」**
+> 把 MCP 的 `inputSchema` 用 `create_model` 动态转 pydantic，每个工具一个 `StructuredTool`，工具名 `mcp_<server>_<tool>`；`MCPToolRegistry` 把绑定名反查回 `(server, 真实工具名)`。
+> ↳ 追问「JSON Schema 里类型认不全怎么办」：映射表只覆盖 string/integer/number/boolean/array/object，未知类型落 `Any`；没有 `properties` 就退成一个 `arguments: dict` 字段，保证工具还能被调用。
+> ↳ 再追问「非 required 参数怎么处理」：给 `default=None`，执行时把 None 值过滤掉再发给 server——这样模型不填可选参数也不会传一堆 null 过去。
+> ↳ 再追问「工具名为什么要规整」：provider 只接受 ASCII 字母数字下划线，`sanitize_name` 把中文和连字符替成 `_`，名字截到 64 字符、模型名截到 80。参数名也走同一个函数。
+> 锚点：`tool_executor.py:11-18`、`:43-50`、`:53-66`、`:68-93`、`:108-138`
+
+**E3 「闭包陷阱那段代码你注意到吗？」**（我这轮的细节，值得主动讲）
+> `build_mcp_tools` 在循环里定义 `_acall`，用**默认参数** `_server: str = server_name` 把当轮的值绑死。如果不这么写，所有工具的回调都会指向最后一个 server/tool——这是我在写逐工具绑定时踩过并写进代码的。
+> 锚点：`tool_executor.py:117-124`
+
+**E4 「三层降级分别是什么？」**
+> 逐工具构造失败 → 退回通用元工具 `mcp_call_tool`；`bind_tools` 也失败 → 退回不带工具的裸模型；长驻连接建不起来 → 退回"按调用新建会话"。工具层出问题只损失能力，不损失可用性。
+> ↳ 追问「为什么还留元工具」：它是零 schema 的兜底，某些 server 返回的 schema 不规范（我遇到过 properties 缺失），有它总比没工具好。
+> ↳ 再追问「降级怎么测」：单测里让 `create_model`/`bind_tools` 抛异常，断言退到下一级；MCP 侧真起一个不联网的 echo server。
+> 锚点：`rag_service.py:161-183`、`tool_executor.py:85-93`、`test/test_mcp_tool_schema.py`
+
+**E5 「长驻连接为什么要单独一个事件循环线程？」**
+> `ClientSession` 和创建它的 loop 绑定，而调用方可能来自 FastAPI 的 loop、Streamlit 的主线程、或工作线程。所以池子在自己线程里 `run_forever`，同步侧 `run_coroutine_threadsafe(coro, loop).result(timeout)`，异步侧 `await asyncio.wrap_future(...)` 把 Future 转回调用方 loop 可 await 的对象。
+> ↳ 追问「同一条 stdio 连接并发调用安全吗」：安全，前提是 SDK 给请求编号——我读了装的 `mcp 1.30.0`，`BaseSession` 有自增 `_request_id`、`_response_routers` 和后台接收循环按 id 派发响应，所以多个 call 复用一条通道不会串。
+> ↳ 再追问「连接挂了怎么办」：`_guarded_call` 失败会 `restart()` 重连再试一次，仍失败才交回上层降级成工具错误文本；30 秒超时由 `MCP_CALL_TIMEOUT` 控。
+> ↳ 再追问「loop 线程怎么收尾」：`_run_loop` 的 finally 里取消剩余任务、跑完 gather 再关 loop；`shutdown()` 必须先 submit 完再置 `_dead`，我一开始反了，导致协程从未被 await（`RuntimeWarning`），是个真实踩坑。
+> 锚点：`mcp_client.py:291-345`、`:319-340`、`:353-364`、`:396-412`
+
+**E6 「1.9 ms vs 284.8 ms 怎么测的？」**
+> 用一个不联网的 echo MCP server，长驻和旧的"按调用新建会话"两条路各跑 6 次取中位数；长驻的握手成本一次性落在启动（实测 554 ms）。测的是纯工具往返，不含模型时间，所以只能说明连接开销降了，不能说端到端快了多少。
+> 锚点：`test/echo_mcp_server.py`、`mcp_client.py`（第 7 节命令 6 可复跑）
+
+**E7 「MCP 没配或配置坏了会怎样？」**
+> 不绑工具、退回纯本地 RAG；配置解析异常一律返回空列表；`mcp_servers.json` 三种启用方式（`MCP_SERVER_CONFIG_PATH`、`MCP_SERVERS_JSON`、默认路径）都支持，条目缺 `name`/`command` 静默丢弃。
+> ↳ 追问「配置里的 `python` 依赖 PATH，容器里挂了怎么办」：`_resolve_python_command` 把裸 `python/python3` 解析成当前 `sys.executable`，并把该目录前置进子进程 PATH（`MCP_RESOLVE_PYTHON=0` 可关）。这个坑是真实的——不激活 venv 时子进程用的是系统 python，`import mcp` 失败，MCP 会**静默不可用**。
+> 锚点：`mcp_client.py:14-27`、`:98-140`、`:426-433`
+
+**E8 「工具目录既然有 schema，为什么还往 prompt 里塞一份文本？」**
+> 两个作用：一是帮模型在工具多时选（schema 里 description 常常被 provider 截断/弱化）；二是元工具兜底那条路上，模型必须知道 `server_name`/`tool_name` 该怎么填。
+> 锚点：`rag_service.py:351-353`、`mcp_client.py:573`
+
+### F. 流式与前后端（7 组）
+
+**F1 「流式怎么实现？token 级吗？」**
+> token 级。链本身是 async 生成器，API 层直接 `async for chunk in chain.astream(...)` 在同一事件循环上逐块转成 `data:{"content":...}` 帧，不切片、不起工作线程。
+> ↳ 追问「为什么一定要走 OpenAI 兼容端点」：`ChatTongyi.astream` 实测退化成 `ainvoke`，只出 1 个块；同一模型换 `ChatOpenAI` 走 DashScope compatible-mode 出 13 块、TTFT 从 1164 ms 降到 378 ms。所以 `PREFER_OPENAI_COMPATIBLE` 默认开。
+> ↳ 再追问「LangChain 有什么坑」：`RunnableLambda` 包 async 生成器后**不能同步 `.stream()`**，直接抛 `Cannot stream a coroutine function synchronously`；Streamlit Demo 因此走我写的 `stream_sync`——独立线程 + 独立 loop 驱动 `astream`，用 `queue.Queue` 把块交回同步侧。
+> 锚点：`rag_service.py:93-110`、`:112-158`、`api/main.py:261-273`、`llm_factory.py:10-11`
+
+**F2 「为什么不用 EventSource？」**
+> 它是 GET，我的 `/chat` 是 POST 带 body，还要挂 `AbortController` 的 `signal`。所以用 `fetch + getReader()` 手解 SSE。
+> ↳ 追问「手解要注意什么」：`decoder.decode(value, {stream:true})` 防中文被字节边界劈开；按 `\n\n` 切块后 `pending = blocks.pop()` 保留不完整尾块等下一段拼上。
+> ↳ 再追问「后端按字符切片时会不会劈开汉字」：旧版按 Python **字符串**切片，帧内不劈汉字，但传输层照样会在任意字节断开——两层要分清，现在后端已经不发切片了。
+> 锚点：`App.vue:190-212`（前端）、`api/main.py:261-273`（后端）
+
+**F3 「SSE 有哪几类事件？」**
+> 6 类：`session`（首帧回权威会话 id）、无名 `data`（文本增量）、`sources`（引用溯源）、`trace`（链路指标）、`error`、`done`。响应头带 `Cache-Control: no-cache` 和 `X-Accel-Buffering: no`。
+> ↳ 追问「为什么是 6 类而不是复用一种事件」：前端要按类型分派不同状态（会话 id / 正文 / 引用 / 调试行），塞成一种就得约定字段名，事件名更直白也更好定位问题。
+> ↳ 再追问「error 之后还有 done 吗」：没有——异常分支只发 error 帧，靠流自然结束收尾，前端 finally 复位。这点我确认过。
+> 锚点：`api/main.py:258`、`:273`、`:283`、`:295-296`、`:311-313`、`:318-322`
+
+**F4 「停止生成时后端发生什么？」**
+> `AbortController.abort()` → 生成器被丢弃 → `CancelledError` → 我补一条 `aborted=true` 的 trace 再 re-raise。因为收尾不执行，**这一整轮问答不会写进历史**，磁盘和 UI 一致；`finally` 仍会删掉重新生成用的临时会话。
+> ↳ 追问「为什么不是在取消时把已生成的部分落盘」：两种语义我都想过。落半截会让"用户没看完的答案"进入下一轮上下文；不落盘则用户重问一次就是干净的。我选了后者，代价是已生成文本不留痕。
+> ↳ 再追问「旧版为什么会 UI 和磁盘不一致」：旧实现是工作线程继续跑完并落全文，前端 abort 只是停止收帧，所以刷新后变长。
+> 锚点：`api/main.py:297-316`、`rag_service.py:105-110`
+
+**F5 「引用溯源怎么做到不打断流式？」**
+> 往链的输入字典里塞两个可变对象当 sink（`sources_sink` / `metrics_sink`）。`RunnableWithMessageHistory` 不会复制这个 dict，所以链结束后 API 层还读得到；而写入历史的仍是拼接后的纯文本 AI 消息，溯源 JSON 不污染下一轮上下文。
+> ↳ 追问「你怎么确认不复制」：写探针脚本实测——链执行完后 sink 里的元素仍在，且历史文件里没有 sink 内容。这是 LangChain 包装器语义，不是我想当然。
+> ↳ 再追问「抽取本身要调模型吗」：不调。答案里的"第X条"用正则抽，和证据的 `article_no~chunk_article_end` 区间做整数对齐，零成本、可单测。
+> 锚点：`rag_service.py:112-158`、`:403-424`、`citations.py:34-40`、`:43-86`
+
+**F6 「sources/trace 前端刷新就没了，为什么？」**
+> 它们不属于历史消息，只属于本次生成。流结束后我先按位置备份再 `loadSessions()` 回填，所以**同一页里不闪**；要跨刷新保留就得把引用写进消息 metadata——这是我列的下一步之一。
+> ↳ 追问「为什么后端历史不直接存引用」：历史文件是给模型看的上下文预算，往里塞结构化 JSON 会挤掉对话轮次；我宁可分开存。
+> 锚点：`App.vue:213-230`、`history_store.py:302-318`
+
+**F7 「前端怎么知道该显示哪条回答的下标？」**
+> 重新生成时前端传**可见数组下标**，服务端把它映射成磁盘真实下标（`visible_indexes` 只数 human/ai，跳过内部摘要），并做四道一致性校验，全部返回 409。
+> ↳ 追问「四道是什么顺序」：越界 →"目标回答已不存在"、目标不是 ai →"目标消息不是助手回答"、往前找不到 human →"找不到对应的问题"、问题文本不等 →"问题与目标回答不匹配"。
+> ↳ 再追问「为什么要校验问题文本」：前端本地数组和磁盘可能在压缩后错位；用原问题做锚能挡掉"点错行"这种静默错误。
+> 锚点：`api/main.py:221-241`、`App.vue:246-260`
+
+### G. 记忆与存储（6 组）
+
+**G1 「三层压缩具体怎么算？」**
+> ①分离旧摘要（多条只取最后一条做增量基线）②滑窗保留最近 3 轮 ③总轮次 ≥5 且更旧轮次非空时，把旧轮交给轻量模型增量摘要（≤1500 字）④重建为 `[SystemMessage(摘要)] + 最近轮` ⑤按 4000 token 预算从最旧轮开始删，**下限 1 轮**。
+> ↳ 追问「trigger 为什么是 5」：不是常量，代码里夹紧成 `max(keep+1, configured)`，保证 trigger 一定大于窗口，否则"所有轮既保留又被摘要"逻辑自相矛盾。
+> ↳ 再追问「摘要会被预算裁掉吗」：不会，裁剪只作用于最近轮次数组，摘要永远先拼回去——裁到只剩摘要就等于没有对话了。
+> ↳ 再再追问「为什么下限硬留 1 轮」：宁可超预算也不能把上下文裁空，否则最后一问完全没有上文。
+> 锚点：`history_store.py:188-286`、`:212-216`、`:246-273`
+
+**G2 「token 怎么数的？」**
+> 估算 `max(1, len(content)//2) + 6`。中文 1 token ≈ 1.5–2 汉字，取 len/2 折中，`+6` 是消息结构开销的固定项。requirements 里装了 `tiktoken` 但主链路不用。
+> ↳ 追问「为什么不用 tiktoken」：目标是稳定控上限、不是精确计费；而且 Qwen 的 tokenizer 不等于 cl100k，用 tiktoken 数出来的反而误导。
+> ↳ 再追问「+6 对不同角色有区别吗」：没有，所有消息一视同仁，代码里它就是个常量 `role_overhead`。
+> 锚点：`history_store.py:64-82`
+
+**G3 「摘要为什么用轻量模型？会不会越滚越大？」**
+> 摘要不需要最强推理但每轮都可能触发，成本敏感，`qwen3.8-flash` 便宜、输出更短更稳。膨胀两道闸：1500 字截断 + 增量更新 prompt 明写"不要简单重复"，并且要求 6–12 条要点。
+> ↳ 追问「摘要模型挂了」：`_fallback_summary` 把旧摘要 + transcript 拼接后截断，**保证压缩永不因外部依赖失败而中断对话**。
+> ↳ 再追问「怎么证明不膨胀」：有一条幂等测试——同一份历史压两次，第二次体积不增长。
+> 锚点：`history_store.py:94-116`、`:119-163`、`test/test_memory_compression.py`
+
+**G4 「历史文件为什么要加锁原子写？」**
+> 旧实现是"全量读 → 压缩 → 覆盖写"，同会话并发写有竞态。现在 `_atomic_write` 用稳定的 `{path}.lock` 做 `fcntl.flock(LOCK_EX)` 排他锁，写临时文件 `{path}.{pid}.tmp`，`flush + fsync` 后 `os.replace` 原子替换。
+> ↳ 追问「为什么锁文件不能带 pid」：给各自的临时文件加锁根本不互斥，锁必须打在**所有写者都会碰到的同一个名字**上。
+> ↳ 再追问「锁文件残留怎么办」：`.lock` 是常驻边车，只有 `delete_history` 清它；同时 `list_session_ids` 显式排除 `.lock/.tmp`——这里我踩过坑：锁文件名也是 `chat_` 开头，一开始会话列表会冒**幽灵会话**，是单测逼出来的回归。
+> ↳ 再再追问「flock 会阻塞多久」：没设 `LOCK_NB`，是阻塞式；本地单用户下竞争极短，因为写只是一次 JSON 覆盖。真要防长阻塞我会加超时。
+> 🔇 接招：Windows 没有 `fcntl` 时是 no-op（无互斥），我代码里对导入失败做了兜底，Linux/macOS 才有真锁。
+> 锚点：`history_store.py:21-24`、`:27-50`、`:453-456`、`:470-480`
+
+**G5 「会话怎么排序、标题怎么不被覆盖？」**
+> 排序三元组：置顶优先、`updated_at` 倒序、id 小写。标题自动取首次提问前 28 字，`set_auto_session_title` 只在"既没有 title 又不是 manual"时写；手动改名走 `manual=True` 且长度上限 80。
+> 锚点：`history_store.py:409-417`、`:398-407`、`:445-468`、`api/main.py:126-133`、`:280`
+
+**G6 「重新生成为什么要临时会话？」**
+> 因为我要"用历史前缀重答某一轮"，但不想改 LangChain 链。做法是新建 `regen_{uuid}` 一次性会话，把目标问题**之前**的历史原样写进去（`compress=False` 避免压缩改变前缀，`touch=False` 避免污染排序时间），跑完链后覆盖那一条答案、`finally` 删除临时会话。临时 id 也不会出现在列表里，因为 `list_session_ids` 只认 `chat_` 前缀。
+> 锚点：`api/main.py:243-249`、`:314-316`、`history_store.py:419-433`、`:453`
+
+### H. API 治理与部署（6 组）
+
+**H1 「鉴权怎么设计的？」**
+> 刻意做成"不设 `API_AUTH_TOKEN` 就完全不生效"：设了才校验 `Authorization: Bearer <token>` 或 `x-api-key`，六个路由统一挂依赖。理由是这是本机单人项目，强制鉴权会让开发和演示都变摩擦——**取舍，不是忘了加**。
+> ↳ 追问「Bearer 前缀大小写敏感吗」：敏感，我用 `removeprefix("Bearer ")`；不带前缀的值我也当令牌用，所以直接扔 token 也能过。两个头都传时 auth 头优先。
+> ↳ 再追问「`/health` 要令牌吗」：不要，它既无鉴权也无限流，方便容器 healthcheck。
+> 🔇 接招：① 前端 fetch 目前都不发令牌头，真设了 token 网页会全量 401——补法是 `apiBase` 旁加统一 `authHeaders`；② 比较不是恒定时间的；③ `session_id` 由客户端自由传，没有归属校验，所以它是共享密钥而不是身份认证。被问"能上线吗"就答"换网关鉴权 + 用户体系 + Redis 限流"。
+> 锚点：`api/main.py:107-116`、`:153-155`、`core/config.py:105`
+
+**H2 「限流怎么做的？」**
+> 进程内令牌桶：`rate = max(0.1, 5)`、`capacity = max(1, 10)`，用 `time.monotonic` 按流逝时间补令牌并封顶，取不到 1 枚就 429。限速维度是 `request.client.host`，`threading.Lock` 保护桶。
+> ↳ 追问「多 worker 共享吗」：不共享，桶是进程内 dict；真要限流换 Redis。这也是我为什么把它定位成"防手抖连点"而不是抗攻击。
+> 🔇 接招：没有处理 `X-Forwarded-For`（走代理时所有请求会被算成同一个来源 IP），桶的 key 也不淘汰。
+> 锚点：`api/main.py:79-97`、`:103-104`、`:119-124`
+
+**H3 「上传链路的校验顺序？」**
+> 后缀必须是 `.txt`（大小写不敏感，否则 415）→ 空字节 422 → 先整体 `read()` 再判 20 MB（413）→ `utf-8-sig` 解码（带 BOM 兼容，失败 400）→ 交给 `asyncio.to_thread` 跑同步入库。业务返回 `[Repeat]`/`[Warn]` 字符串，不是异常。
+> ↳ 追问「为什么用 `to_thread`」：`upload_by_str` 里有 embedding 网络调用和 Chroma 写，都是同步阻塞，直接 await 会卡住事件循环。
+> 锚点：`api/main.py:325-345`、`ingest_service.py:64-91`
+
+**H4 「部署怎么做的？」**
+> 两容器：backend `python:3.11-slim` 跑 uvicorn，frontend multi-stage（node 构建 dist → `nginx:1.27-alpine` 托管）。`data/`、`chroma_db/`、`chat_history/`、`md5.text` bind mount，`mcp_servers.json` 只读挂载，`restart: unless-stopped`。
+> ↳ 追问「`EXPOSE 8000` 和 `ports` 的区别」：EXPOSE 只是元数据，真正映射靠 `ports`。
+> ↳ 追问「`depends_on` 能保证后端 ready 吗」：不能，只保证启动顺序；正确做法是 healthcheck 或前端重试，现在首屏失败就是提示"请确认服务已启动"。
+> ↳ 再追问「为什么前端不反代 `/api`」：当前 nginx 只托管静态文件，浏览器按 `VITE_API_BASE_URL` 跨域直连 8000，靠后端 CORS 放行。所以本机好用，但把前端给别人访问时对方会去连它自己的 localhost——要显式配 base url。
+> 锚点：`docker-compose.yml`、`frontend/Dockerfile`、`api/main.py:54-62`
+
+**H5 「XSS 怎么防？」**
+> 助手输出的 markdown 走 `DOMPurify.sanitize(marked.parse(text))` 才 `v-html`，用户消息只用插值不产 HTML。
+> ↳ 追问「为什么这是必答题」：模型输出可能夹 `<img onerror>`（间接 prompt injection → XSS），`marked` 直出 `v-html` 就是存储型 XSS，DOMPurify 是这层唯一防线。
+> ↳ 再追问「会话 id 呢，它会被当文件名」：`re.fullmatch(r"chat_[A-Za-z0-9_-]{1,120}")` 白名单，挡 `chat_../../etc/passwd` 这类路径穿越，不过就 422。
+> 锚点：`App.vue:302-304`、`api/main.py:136-138`
+
+**H6 「每请求 trace 解决什么问题？」**
+> 以前只有散落的 print，回答"这一问慢在哪"只能猜。现在一行 JSON 带 `search_query / rewritten / evidence_chunks / expanded_chunks / reranked / tool_rounds / mcp_live / question_chars / answer_chars / latency_ms / aborted`，同数据经 `event: trace` 给前端，只在 `import.meta.env.DEV` 渲染成一行灰字。
+> 锚点：`rag_service.py:403-424`、`api/main.py:285-296`
+
+### I. 测试、数字与口径（6 组）
+
+**I1 「63 个单测怎么做到不联网、不要密钥？」**
+> 四类手段：假对象（假 chat model / 假 MCP 执行器 / `FakeChroma`）、patch 掉摘要、临时目录代替真实 `chat_history/`、以及一个真起子进程但不联网的 `echo_mcp_server.py` 验证长驻握手。
+> ↳ 追问「哪些没测」：真实模型输出质量没测（需要密钥和人工判断），前端零自动化测试，只有 `npm run build` 的编译期校验加手工点击。
+> 锚点：`test/test_agent_stream.py`、`test/test_api_stream.py`、`test/test_retrieval_enhancements.py`、`test/test_mcp_tool_schema.py`、`test/test_chunk_split_and_storage.py`
+
+**I2 「你给的每个数字，对照条件是什么？」**
+> 全部是"同模型、同机器、同问题"的对照：1 块/TTFT 1164ms vs 13 块/378ms（qwen-max 同型号）；1.9ms vs 284.8ms（echo server 各 6 次中位数，不含模型时间）；10427ms vs 808ms（qwen3.8-max 思考开关）；128→130 chunk、825→600 字、超限 0（同一部刑法重新切分）。
+> ↳ 追问「所以你不能说什么」：不能说"延迟降低 3 倍"这类跨条件结论，也不能给任何质量提升百分比。
+> 锚点：第 7 节 8 条复跑命令
+
+**I3 「CI 跑什么、不跑什么？」**
+> 后端 63 例单测 + 覆盖率产物 + 前端 `npm run build`。不跑需要密钥的 live 用例，不跑 Docker 构建，不做端到端。
+> 锚点：`.github/workflows/ci.yml`、`backend/requirements-dev.txt`
+
+**I4 「LangChain 版本上你踩到什么？」**
+> 三个：`RunnableLambda` 包 async 生成器不能同步 `.stream()`；`RunnableWithMessageHistory` 在 1.4 已标 deprecated（官方指向 LangGraph 持久化，启动会有 warning，我保留它是因为迁移等于重写记忆层）；可变对象能穿透包装器传给链内——sink 那套就靠这个。
+> 锚点：`rag_service.py:93-110`、`:112-158`
+
+**I5 「为什么用 Chroma 而不是 Milvus/pgvector？」**
+> 本地持久化零运维，`PersistentClient` 的目录可以直接 bind mount 进容器。当前瓶颈其实在 BM25 全量常驻而不是向量层。
+> ↳ 追问「换库要改多少」：`VectorStoreService` 那两个方法——`get_vector_docs` 和 `get_all_documents`，检索层是注入 callable，不碰具体库。
+> 锚点：`infra/vector_store.py:7-37`、`rag_service.py:49-64`
+
+**I6 「这个项目和教程的差别在哪？」**（收尾必用，讲差异化）
+> 三点：① 分块是按法律文本结构做的，带 11 个层级元数据，条号可核对；② 邻条扩展和引用溯源都建立在这套元数据上，不是通用 RAG 能直接抄的；③ 法律场景特有难点我列在计划里——条文时效性（已废止要打失效标记并在检索时过滤），这是我在这个领域看到的最实际的坑。
+> 锚点：`legal_chunker.py:212-222`、`neighbor_expansion.py`、`citations.py`
+
+---
+
+### 13.7 被问到「你为什么不……」的通用三段答式
+
+1. **承认约束**："我这是单机 4090、单用户、170 条向量的规模。"
+2. **给出取舍**："所以我把成本花在 X 上，而不是 Y——Y 的收益要到某个规模才出现。"
+3. **留出路**："真要上，改动点在 `文件:行号`，接口已经隔离好了。"
+
+被追问"你这算生产级吗"，就一句：**"这是能自证的原型，不是生产系统——生产要的用户体系、跨进程限流、评测基线我列在计划里。"**（说"我知道边界在哪"比说"我做到了"更抗追问。）
