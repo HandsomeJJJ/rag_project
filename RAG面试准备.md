@@ -6,7 +6,7 @@
 > 文中所有数字为 2026-10-27 在本地仓库当场测得；测量与复跑命令见第 7 节。
 >
 > **⚠️ 2026-10-27 本轮已落地一批升级**（算法层精排/改写/邻条扩展、生成层真 token 流式与逐工具 schema、工程层 MCP 长驻连接与鉴权限流 trace）。
-> **先读第 11 节**，那里给出每项的改动位置与实测前后数字；本文件其余小节里凡与第 11 节冲突的描述，都以第 11 节为准（旧描述我在对应处标了「已升级」）。
+> **先读第 11 节**（每项的改动位置与实测前后数字）和**第 12 节**（端到端职责表 + 一次提问的 27 步调用顺序）；本文件其余小节里凡与这两节冲突的描述，都以这两节为准（旧描述我在对应处标了「已升级」）。
 
 ---
 
@@ -778,6 +778,7 @@ A = 当时真实存在、面试官读代码能看出来；B = 设计上缺失。
 - **前端零自动化测试**：Vitest 未装，Vue 改动只有 `npm run build` 的编译期校验加手工点击。
 - **可观测性只升级了一半**：现在每请求一行 `RAG_TRACE` JSON（召回/扩展/精排/改写/工具轮次/耗时/是否中止），但仍是 stdout；`_print_debug_block`、`[MEMORY_COMPRESSION]`、`[RERANK]`、`[MCP]` 各打各的，没有统一 logger 配置、没有 trace id、没有 token 用量统计。
 - **无 chunk 删除/更新接口**：知识库只增不改；本轮分块规则变了也**没法重灌**（MD5 去重会挡），重建必须先清 `md5.text`——现存 170 条向量仍是旧切分产物。
+- **鉴权只做了服务端那一半**：`require_token` 挂在六个路由上，但前端 `App.vue` 的 fetch **没有任何一个发 `Authorization`/`x-api-key`**——所以一旦真的设置 `API_AUTH_TOKEN`，Vue 页会全量 401，只有 curl 与 `/docs` 可用。补法是在 `apiBase` 旁加统一的 `authHeaders` 与 `request()` 封装；且要说清这只是**共享密钥**，放前端就必然暴露，不能当用户身份认证（我仍然没有用户体系与会话归属校验）。
 - **无 lint / `.pre-commit`**：CI 只跑单测与前端构建。
 - **LangChain 版本债**：`RunnableWithMessageHistory` 在 1.4 已标 deprecated（官方指向 LangGraph 持久化），启动时打 DeprecationWarning。迁移会重写记忆层，本轮没动。
 - **引用溯源不落盘**：`sources` 只活在本轮生成结果里，刷新会话后没有引用条；要持久化得把引用写进消息 metadata。
@@ -965,3 +966,75 @@ curl -s -X POST localhost:8000/chat -H 'Authorization: Bearer secret-123' \
 - **知识库仍是旧切分产物**：库里 170 条向量是分块升级前灌的；MD5 去重会挡住重灌，重建要先清 `md5.text`（清完后刑法 130 + 教育法 21 + 劳动法 21 = **172**）。
 - **本轮改动尚未提交**（工作区状态：16 个已跟踪文件被改、12 个新文件未跟踪，另有 `chroma_db/chroma.sqlite3` 因运行被写入）。
 - **覆盖率数字未知**：CI 会跑 coverage，本地未装 `requirements-dev.txt`，所以我只报"63 例全绿"，不报百分比。
+
+---
+
+## 12. 端到端职责与调用顺序（前端做什么、后端怎么分派、谁先谁后）
+
+> 这节是"把整个项目逻辑讲清楚"的标准答案骨架。所有位置都是本轮结束时实测的行号。
+
+### 12.1 职责边界表
+
+| 层 | 负责 | **明确不负责** | 代码 |
+|---|---|---|---|
+| Vue3 前端 | 输入采集、会话列表 UI、SSE 手解与逐字渲染、滚动、复制、停止按钮、引用条展开、错误条文案 | 不做检索、不拼 prompt、不算 token、不管历史压缩、不判定要不要调工具；会话搜索是纯前端 `computed` 过滤 | `frontend/src/App.vue`（566 行），入口 `streamQuestion` `:154-240` |
+| FastAPI | 路由、Pydantic 入参校验、`session_id` 白名单校验、鉴权与限流、SSE 封装、异常→`event: error`、生命周期单例 | 不含任何 RAG 业务逻辑：它只调 `rag_service.chain.astream(...)` 一个点 | `backend/api/main.py`（345 行），`/chat` `:207-322` |
+| LangChain 链 | 把"检索→拼 prompt→模型→工具循环→收敛"编排成一个 async 生成器；并把历史读写挂上 | 不管 HTTP、不管编码/JSON | `generation/rag_service.py:93-109`（`_build_chain`）、`:340-425`（`_run_agent_stream`） |
+| 检索层 | 混合召回、RRF、精排、邻条扩展、BM25 索引失效 | 不调模型、不写历史 | `retrieval/hybrid_retriever.py:115-141`、`reranker.py`、`neighbor_expansion.py` |
+| 工具层 | MCP 长驻连接池、逐工具 schema、绑定名反查、异常吞成文本 | 不改答案文本 | `agent/mcp_client.py:213/291`、`agent/tool_executor.py` |
+| 记忆层 | 轮次切分、滑窗、增量摘要、token 预算、原子写 + 锁 | 不参与本次生成（只在写盘时生效） | `memory/history_store.py:188-287`、`:27-50` |
+| 入库层 | 预处理、结构化分块、MD5 去重、分批写 Chroma | 与问答链路完全解耦 | `ingestion/ingest_service.py:60-95` |
+
+**一句话切分**：前端只管"呈现与输入"，FastAPI 只管"进出与治理"，业务全在 `RagService` 的链里，链再往下分给检索/工具/记忆三个独立模块。
+
+### 12.2 一次提问的完整时序（前端 → 后端 → 分派 → 回流）
+
+| 步 | 发生什么 | 位置 |
+|---|---|---|
+| 1 | 用户回车，`send()` 取出并清空输入框，转给 `streamQuestion(text)` | `App.vue:147-152` |
+| 2 | 前端**乐观 push** 两条消息（user + 空 assistant），把空 assistant 的**对象引用**存进局部 `answer`；置 `busy`，建 `AbortController` | `App.vue:159-173` |
+| 3 | `fetch(POST /chat)`，body `{question, session_id, regenerate_message_index?}`，带 `signal` | `App.vue:176-187` |
+| 4 | CORS 放行（`CORS_ORIGINS` 默认 5173）→ Pydantic 校验 → `question` 空则 422 | `main.py:54-62`、`:65-68`、`:209-211` |
+| 5 | `session_id` 为空则服务端生成 `chat_{uuid[:12]}`，再走 `re.fullmatch` 白名单（它直接当文件名，防路径穿越） | `main.py:212-213` |
+| 6 | `require_token`（未设 env 即直通）→ `TokenBucket` 限速 5rps/突发 10，超了 429 | `main.py:79-124`（桶 79-105、`require_token` 107-117、限速依赖 119-124） |
+| 7 | 若是重新生成：把前端可见下标映射成磁盘真实下标（跳过内部摘要），四道校验不过一律 409；再建一次性临时会话 `regen_{uuid}`，只写"目标问题之前"的历史且 `compress=False` | `main.py:218-249` |
+| 8 | 从 `app.state` 取**进程级单例** `RagService`（lifespan 里初始化：连 Chroma、建 embedding、扫 MCP 配置并 `start()` 长驻握手） | `main.py:214`、`:41-48` |
+| 9 | 返回 `StreamingResponse(media_type="text/event-stream", headers={Cache-Control: no-cache, X-Accel-Buffering: no})` | `main.py:318-322` |
+| 10 | **SSE 首帧** `event: session` 把权威会话 id 发回，前端立刻更新 `activeId`（未 abort 才更新） | `main.py:258`、`App.vue:202-203` |
+| 11 | API 层调 `rag_service.chain.astream({input, sources_sink, metrics_sink}, session_config)` | `main.py:261-267` |
+| 12 | `RunnableWithMessageHistory` 先按 `configurable.session_id` 读历史，注入 `history` 键 | `rag_service.py:93-109` |
+| 13 | **【检索第一步】查询改写**：轻量模型按历史把"它/那条"补全成自包含检索式；失败退回原问题（`rewritten=false`） | `rag_service.py:225-252` |
+| 14 | **【检索第二步】双路并行召回**：Chroma `similarity_search` top20 + 字符级 BM25 top20；BM25 索引先比内容指纹决定复用还是重建 | `hybrid_retriever.py:115-126`、`:90-108` |
+| 15 | **【第三步】RRF 去重融合**：`Σ1/(60+rank)`，候选池放宽到 20 条 | `hybrid_retriever.py:28-47`、`:109-113` |
+| 16 | **【第四步】cross-encoder 精排**取 top6；无密钥/超时/结构不认识 → 原样退回 RRF 顺序 | `:128-136`、`reranker.py:67-131` |
+| 17 | **【第五步】邻条扩展**：用 `article_no/chunk_article_end` 在同 (source, chapter, section) 内补相邻 chunk，4000 字预算，严格不跨节 | `:137-141`、`rag_service.py:78-91`、`neighbor_expansion.py:87` |
+| 18 | **拼 prompt**：system = 角色 + 四段输出结构 + 五条规则 + 编号证据（带 source/chapter/article）+ MCP 工具目录；空证据写"无相关参考资料" | `rag_service.py:185-223` |
+| 19 | **模型选择**：`has_tools()` 真则用 `tool_model`（逐工具 schema 绑定），否则裸 `chat_model`；`messages = [system] + history + [human]` | `rag_service.py:355-361`、`:161-183` |
+| 20 | **Agent 循环（≤3 轮）**：`_stream_round` 用 `model.astream()` 逐块产出 → 立刻 `yield` 给 API → API 直接转成 `data:{content}` 帧；累计块用于解析 `tool_calls` | `rag_service.py:327-338`、`:367-398`、`main.py:268-273` |
+| 21 | **有 tool_calls 才继续**：`MCPToolRegistry` 反查 `(server, 真实工具名)` → `mcp_executor.aexecute` → 池子在专属事件循环线程上跑 `ClientSession.call_tool`（`run_coroutine_threadsafe`/`wrap_future` 跨 loop）→ 结果包成 `ToolMessage` 追加进 `messages` → 回到第 20 步；**异常被吃进工具文本**，会话不断 | `rag_service.py:306-325`、`tool_executor.py:53-66`（反查表）、`mcp_client.py:345-392` |
+| 22 | 无 tool_calls → 该轮文本即最终答案；3 轮用尽则**强制再要一次纯文本**兜底 | `rag_service.py:377-398` |
+| 23 | 收尾（顺序有讲究）：**先**在 `metrics_sink` 写链路指标、**再**在 `sources_sink` 写 `extract_citations(final_text, local_docs)`（纯文本对齐，不调模型） | `rag_service.py:403-423` |
+| 24 | **写历史**（由 `RunnableWithMessageHistory` 触发，链结束后）：`add_messages` → 全量读 → `_compress_messages` 三层压缩 → `_atomic_write`（`.lock` + 临时文件 + `fsync` + `os.replace`）→ 更新 `updated_at` | `history_store.py:302-320`、`:188-287`、`:27-50`（`_atomic_write` 内的 `fsync`/`os.replace`） |
+| 25 | API 层用 sink 里的溯源发 `event: sources`，用指标拼 trace（`session_id/regenerate/question_chars/answer_chars/latency_ms/aborted/search_query/rewritten/evidence_chunks/expanded_chunks/reranked/tool_rounds/mcp_live`），打一行 `RAG_TRACE` 后发 `event: trace`，最后 `event: done` | `main.py:275-296`、`:147-150`（`_trace` 落一行 `RAG_TRACE`） |
+| 26 | 前端逐帧：`decoder.decode(value, {stream:true})` 防中文跨字节；按 `\n\n` 切块并 `pending = blocks.pop()` 保留不完整尾块；按事件名分派；每帧 `await scrollBottom()` | `App.vue:190-212` |
+| 27 | 流结束后前端**先按位置备份 sources/trace**（后端历史不存这些），再 `loadSessions()` 用服务端数据覆盖本地数组并回填，避免引用条闪没；`finally` 复位 `busy/activeController` | `App.vue:213-239` |
+
+**中止分支**（穿插在 20-27 之间任一时刻）：前端 `controller.abort()` → fetch 抛 `AbortError`，前端直接 return 保留已渲染文本（失败才回滚/`pop()`）→ 服务端生成器被丢弃 → `CancelledError` → 记 `aborted=true` 的 trace 后 re-raise → **因为收尾不执行，这一整轮问答不落盘**。`finally` 仍会删掉重新生成用的临时会话。
+
+### 12.3 一次上传的时序（与问答链路解耦）
+
+`uploadFile` 用 `FormData` 且**不写 Content-Type**（让浏览器带 boundary，`App.vue:282-300`）→ `/upload` 校验扩展名（非 `.txt` 415）、20 MB 上限（413）、`decode("utf-8-sig")` 兼容 BOM（`UnicodeDecodeError` 400）→ `KnowledgeBaseService.upload_by_str`：预处理 → MD5 命中直接 `[Repeat]` → 结构化解析与分块 → 按 10 条一批写 Chroma（DashScope 单批上限）→ 追加 `md5.text`（`ingest_service.py:64-95`）。**入库不碰 `RagService`**，只靠 BM25 内容指纹在下次检索时自动重建索引——这是两层解耦的关键设计。
+
+### 12.4 三条"为什么这么切"的答案
+
+1. **为什么业务不写在 FastAPI 里**：`/chat` 只做治理与封装，业务集中在 `RagService.chain`，所以 Streamlit Demo 能用**同一个链**（走 `stream_sync` 同步桥），单测也能直接驱动 `_run_agent_stream` 而不必起 HTTP。
+2. **为什么溯源用可变 sink 而不是让链返回对象**：链的输出类型被流式约束成 `AsyncIterator[str]`，塞结构化 JSON 会打断文本流；`RunnableWithMessageHistory` 不复制输入字典里的 list，所以链结束后 API 层还能读到，而**写入历史的仍是拼接后的纯文本消息**，溯源不会污染下一轮上下文。
+3. **为什么历史压缩只在写盘时做**：压缩是磁盘与上下文预算的事，本次生成已经拿到 `history` 了；放在写盘一侧让"读"和"治理"分开，也保证单测能单独验证压缩而不碰模型。
+
+### 12.5 可开口三句（整条链路）
+
+> 前端只负责呈现和输入：回车后乐观插入两条消息，用 `AbortController` 包住 `fetch(POST /chat)`，拿到的是 `text/event-stream`，我自己用 `getReader()` 按 `\n\n` 解帧、保留不完整尾块、解码带 `stream:true` 防中文被字节边界劈开。
+>
+> FastAPI 不含 RAG 逻辑，只做进出和治理：Pydantic 校验、`session_id` 正则白名单、可选令牌鉴权、令牌桶限流、SSE 首帧回权威会话 id、异常统一成 `event: error`，业务全交给 lifespan 里的进程级单例 `RagService`，链是一个 async 生成器，我在同一个事件循环上逐块转发，不再切片。
+>
+> 后端接到问题后的分派顺序是固定的：查询改写 → 双路召回（向量 20 + BM25 20）→ RRF 出 20 候选 → gte-rerank-v2 精排 top6 → 按条号做同章节邻条扩展 → 拼 system prompt 和工具目录 → function-calling 循环最多 3 轮，工具要调就走 MCP 长驻连接池、结果以 `ToolMessage` 回喂 → 无 tool_calls 或轮次用尽即收敛；同时用两个 sink 收链路指标和引用溯源，链结束后历史按三层压缩加锁原子写盘，最后把 `sources`、`trace`、`done` 三个事件补发给前端。
