@@ -13,7 +13,7 @@ backend/.venv/bin/python -m pip install -r backend/requirements.txt -r backend/r
 (cd frontend && npm ci)
 ```
 
-在根目录 `.env` 填入 `DASHSCOPE_API_KEY`，按账号可用模型设置 `CHAT_MODEL_NAME` 和 `LIGHT_MODEL_NAME`。**新克隆不含数据库**，首次使用先按下节建库。已有 `rag_v2` 的本机跳过建库。
+在根目录 `.env` 填入 `DASHSCOPE_API_KEY`，按账号可用模型设置 `CHAT_MODEL_NAME` 和 `LIGHT_MODEL_NAME`。**新克隆不含数据库**，首次使用按下文同步官方原文。需要向量检索时再建库。已有 `rag_v2` 和 `official.json` 的本机可直接启动。
 
 ```bash
 # 终端一
@@ -28,6 +28,24 @@ backend/.venv/bin/python -m pip install -r backend/requirements.txt -r backend/r
 
 - **Docker** 在根目录运行 `docker compose up -d --build`，打开 [本机 8080](http://127.0.0.1:8080)。用 `docker compose down` 停止。仅用 Docker 建库时，在下面命令中把 `.venv/bin/python` 换成 `docker compose run --rm backend python`，从根目录执行。
 - **Streamlit 备用入口** 在 `backend/` 运行 `.venv/bin/python -m streamlit run app/streamlit_chat.py --server.address 127.0.0.1`。同一份嵌入式 Chroma 一次只用一种服务入口，FastAPI 保持单进程。
+
+### 查法条、核对和反馈
+
+- 点「查法条」或按 Ctrl / ⌘ 加斜杠，输入法名、条号或关键词。选中版本后可翻页、复制原文、带入提问，保留已写的草稿。
+- 直接问「《劳动法》第36至38条原文」，再追问「那第39条呢」。指定原文时直接返回本地条文。多个法名无法消歧时会追问。
+- 点回答中的引用编号查看原文和日期。「已核对来源」表示与固定官方文本匹配。核验提示覆盖证据编号、数值、引文和部分语义冲突，仍需核对时效及适用条件。
+- 回答下方可评价、补充更正或撤回。反馈只保存在本地会话，重生成时清除该条旧反馈。右上角导出 TXT 包含已保存问答和引用，不含草稿、令牌、反馈备注。
+
+## 同步官方资料
+
+在 `backend/` 执行。下载仅访问[来源清单](backend/ingestion/sources.json)中的公开网页。条号、条数、正文 SHA-256 均通过后才一次性更新本地 `chroma_db/official.json`。网页变更时保留原文件，核对新版本、日期和正文差异后再维护清单。
+
+```bash
+.venv/bin/python -m ingestion.official --apply
+.venv/bin/python test/evaluate_retrieval.py --installed
+```
+
+清单覆盖民法典、刑法、劳动法、劳动合同法、劳动争议调解仲裁法、劳动争议司法解释（二）、教育法和义务教育法，共 2,194 条。保留旧库时还可用「1997年版」查询历史刑法。仅收录正文条文，未包含全部附件、配套规定和此后修订。同步本身不调用付费模型。相同正文可复用已有向量，新增正文走条号、关键词检索和可选精排。设 `USE_OFFICIAL_LIBRARY=0` 重启可停用补充库。
 
 ## 建库、更新与回滚
 
@@ -55,13 +73,15 @@ backend/.venv/bin/python -m pip install -r backend/requirements.txt -r backend/r
 | --- | --- |
 | `GET /health` | 公开存活检查，不验证模型可用性 |
 | `GET /sessions` | 按标题 `q` 搜索，`limit` 默认 30、最大 100，`offset` 分页，只返回摘要 |
+| `GET /library`、`GET /library/articles` | 按当前可见快照列出法律，按 `source`、`version`、`q`、`offset`、`limit` 筛选条文 |
+| `POST /sessions/{id}/messages/{mid}/feedback` | `rating` 传 `up`、`down` 或 `null` 撤回，可带 `note`、`expected_revision` |
 | `/sessions/{id}` | GET 详情，PATCH 改标题，DELETE 删除，POST 到 `/pin` 子路径置顶 |
 | `POST /chat` | 发送 `question`，续聊带 `session_id` 和 `expected_revision`，重生成再带 `regenerate_message_id` |
 | `POST /upload` | 管理员用表单字段 `file` 上传 |
 
 SSE 顺序为 `session → 正文增量 → sources → trace → done`。仅在完整回答和引用写入后发送 `done`。收到 `error`、版本冲突或意外断流时刷新会话核对。
 
-根目录 [mcp_servers.json](mcp_servers.json) 默认启用搜索工具，设置 `MCP_SERVERS_JSON=[]` 可关闭默认工具。在线问答可能发送问题、必要历史、证据及工具查询到外部服务，避免输入敏感信息。引用只核对库内出处，法规时效和结论需另行核实。
+根目录 [mcp_servers.json](mcp_servers.json) 默认启用搜索工具，设置 `MCP_SERVERS_JSON=[]` 可关闭默认工具。在线问答可能发送问题、必要历史、证据及工具查询到外部服务，避免输入敏感信息。复杂问题最多发起三路检索。默认本地规则核验，设 `ANSWER_REVIEW_ENABLED=1` 后，每个模型生成的回答还会将回答和证据发给轻量模型复核一次，会增加耗时和费用。
 
 ## 离线复核
 
@@ -72,4 +92,4 @@ SSE 顺序为 `session → 正文增量 → sources → trace → done`。仅在
 docker compose config -q
 ```
 
-评测脚本默认以三份 TXT 检查条号定位和引用归属，不调用模型。显式加 `--online` 才在当前库对比向量、BM25、融合、精排和邻条覆盖，会发送开发问题和候选正文并产生费用。
+[200 题离线评测与人工复核](backend/test/quality.md)包含开发集、保留集、扩库对照与复验命令。评测脚本默认以三份 TXT 检查条号定位和引用归属，不调用模型。显式加 `--online` 才在当前库对比向量、BM25、融合、精排和邻条覆盖，会发送开发问题和候选正文并产生费用。

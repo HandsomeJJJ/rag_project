@@ -15,6 +15,7 @@ from ingestion.legal_chunker import (
     parse_legal_article_units,
 )
 from ingestion.legal_preprocess import preprocess_legal_text
+from ingestion.versions import declared_dates
 from retrieval.articles import law_name
 
 CHUNKER_VERSION = "legal-v2"
@@ -51,6 +52,9 @@ def prepare_document(data: str, filename: str):
         config.embedding_model_name,
         text,
     ]
+    dates = declared_dates(data)
+    if dates:
+        identity.extend(f"{key}={value}" for key, value in sorted(dates.items()))
     version = hashlib.sha256("\0".join(identity).encode()).hexdigest()
     for i, meta in enumerate(metas):
         meta.update(
@@ -60,6 +64,7 @@ def prepare_document(data: str, filename: str):
             chunk_id=f"{version}:{i}",
             embedding_model=config.embedding_model_name,
             chunker=CHUNKER_VERSION,
+            **dates,
         )
     return chunks, metas
 

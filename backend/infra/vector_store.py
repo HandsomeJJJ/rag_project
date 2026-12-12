@@ -7,11 +7,13 @@ from langchain_core.documents import Document
 
 from core import config
 from infra.catalog import Catalog
+from ingestion import official
 from ingestion.legal_chunker import (
     build_chunks_from_article_units,
     parse_legal_article_units,
 )
 from ingestion.legal_preprocess import preprocess_legal_text
+from ingestion.versions import backfill
 from retrieval.articles import doc_identity, law_name
 
 
@@ -44,10 +46,10 @@ class VectorStoreService:
         )
 
     def snapshot_key(self):
-        return self.catalog.versions(), config.retrieval_source_filter
+        return self.catalog.versions(), config.retrieval_source_filter, official.stamp()
 
     def get_all_documents(self, key=None) -> list[Document]:
-        versions, source_filter = key if key is not None else self.snapshot_key()
+        versions, source_filter, supplement = key if key is not None else self.snapshot_key()
         active = dict(versions)
         # 仅在首次读取或清单变化时执行，包含尚未迁移到版本清单的旧数据。
         data = self.vector_store.get(include=["documents", "metadatas"])
@@ -69,7 +71,10 @@ class VectorStoreService:
             if not meta.get("version"):
                 meta.update(source=source, version="legacy", law_name=law_name(source))
                 meta["chunk_id"] = doc_identity(doc)
+            backfill(meta)
             visible.append(doc)
+        if supplement:
+            visible.extend(official.supplement(visible, source_filter))
         return visible
 
     def query_snapshot(self, query: str, top_k: int, by_id: dict[str, Document]) -> list[Document]:
@@ -80,4 +85,6 @@ class VectorStoreService:
         return [by_id[d.id] for d in matches if d.id in by_id]
 
     def get_vector_docs(self, query: str, top_k: int) -> list[Document]:
-        return self.query_snapshot(query, top_k, {d.id: d for d in self.get_all_documents()})
+        return self.query_snapshot(
+            query, top_k, {d.id: d for d in self.get_all_documents() if d.id}
+        )

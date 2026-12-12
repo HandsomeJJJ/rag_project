@@ -7,18 +7,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from langchain_core.documents import Document
 
-from retrieval.articles import article_key, doc_identity
+from retrieval.articles import article_key, article_offsets, article_slice, doc_identity, law_of
 from retrieval.articles import cn_number_to_int as cn_number_to_int
 
 _SECTION_KEYS = ("source", "version", "part", "chapter", "section")
 
 
 def scope_key(doc: Document) -> tuple[str, ...]:
-    return tuple(str(doc.metadata.get(field, "")) for field in _SECTION_KEYS)
+    return (law_of(doc), *(str(doc.metadata.get(field, "")) for field in _SECTION_KEYS))
 
 
 def article_number(doc: Document, key: str) -> int | None:
@@ -48,8 +48,10 @@ def expand_with_neighbors(
     max_total_chars: int = 4000,
     *,
     index: dict[tuple, list[Document]] | None = None,
+    relevance_order: bool = False,
+    related: Callable[[Document], Iterable[Document]] | None = None,
 ) -> list[Document]:
-    """在证据预算内补齐每条命中的前后相邻 chunk，输出按条文顺序排列。"""
+    """先补原文明确引用的条，再按预算补相邻条。可保留主命中的精排顺序。"""
     if not hits:
         return []
 
@@ -58,7 +60,23 @@ def expand_with_neighbors(
     for doc in hits:
         selected[doc_identity(doc)] = doc
 
-    used_chars = sum(len(doc.page_content) for doc in hits)
+    used_chars = sum(len(doc.page_content) for doc in selected.values())
+
+    def include(doc: Document, relation: str):
+        nonlocal used_chars
+        identity = doc_identity(doc)
+        if identity in selected or used_chars + len(doc.page_content) > max_total_chars:
+            return
+        selected[identity] = doc.model_copy(
+            update={"metadata": {**doc.metadata, "expanded": True, "relation": relation}}
+        )
+        used_chars += len(doc.page_content)
+
+    if related:
+        for hit in hits:
+            for reference in related(hit):
+                include(reference, "条文引用")
+
     per_side = max(0, int(articles_per_side))
 
     for doc in hits:
@@ -81,14 +99,12 @@ def expand_with_neighbors(
             if target < 0 or target >= len(siblings):
                 continue
             neighbor = siblings[target]
-            identity = doc_identity(neighbor)
-            if identity in selected:
-                continue
-            if used_chars + len(neighbor.page_content) > max_total_chars:
-                continue
-            metadata = dict(neighbor.metadata or {})
-            metadata["expanded"] = True
-            selected[identity] = Document(page_content=neighbor.page_content, metadata=metadata)
-            used_chars += len(neighbor.page_content)
+            offsets = article_offsets(neighbor)
+            if offsets and relevance_order:
+                # 同块可能有数条；邻接只补边界一条，避免挤掉其他主命中。
+                neighbor = article_slice(neighbor, min(offsets) if offset > 0 else max(offsets))
+            include(neighbor, "相邻条文")
 
-    return sorted(selected.values(), key=article_order)
+    return (
+        list(selected.values()) if relevance_order else sorted(selected.values(), key=article_order)
+    )

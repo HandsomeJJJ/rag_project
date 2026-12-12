@@ -98,6 +98,17 @@ def parse_legal_article_units(cleaned_text: str):
         if not line:
             continue
 
+        if line in ("附则", "附 则"):
+            flush_current()
+            current = None
+            state.update(part="", chapter="附则", section="")
+            continue
+        if re.match(r"^第[一二三四五六七八九十]+分编\s", line):
+            flush_current()
+            current = None
+            part = state["part"].split(" · ")[0]
+            state.update(part=f"{part} · {line}" if part else line, chapter="", section="")
+            continue
         if LINE_PART_PATTERN.match(line):
             state["part"] = line
             state["chapter"] = ""

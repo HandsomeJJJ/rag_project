@@ -8,7 +8,7 @@ import threading
 import time
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
@@ -16,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from api.library import Library
 from core import config
 from core.access import authenticate, read_upload
 from generation.rag_service import RagService
@@ -90,6 +91,12 @@ class ChatRequest(BaseModel):
     expected_revision: int | None = Field(default=None, ge=0)
     regenerate_message_id: str | None = Field(default=None, min_length=1, max_length=128)
     regenerate_message_index: int | None = Field(default=None, ge=0)
+
+
+class FeedbackRequest(BaseModel):
+    rating: Literal["up", "down"] | None
+    note: str = Field("", max_length=500)
+    expected_revision: int | None = Field(None, ge=0)
 
 
 class RenameSessionRequest(BaseModel):
@@ -171,6 +178,54 @@ def _trace(metrics: dict[str, Any]) -> None:
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+def _library(request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    service = request.app.state.rag_service
+    snapshot = service.hybrid_retriever.snapshot()
+    current = getattr(service, "_library", None)
+    if current is None or current.key != snapshot.key:
+        current = Library(snapshot)
+        service._library = current
+    return current
+
+
+@app.get("/library", dependencies=[Depends(require_token)])
+def library(request: Request, response: Response):
+    return {"laws": _library(request, response).laws}
+
+
+@app.get("/library/articles", dependencies=[Depends(require_token)])
+def library_articles(
+    request: Request,
+    response: Response,
+    source: str = Query("", max_length=256),
+    version: str = Query("", max_length=128),
+    q: str = Query("", max_length=100),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=50),
+):
+    return _library(request, response).search(source, version, q, offset, limit)
+
+
+@app.post(
+    "/sessions/{session_id}/messages/{message_id}/feedback",
+    dependencies=[Depends(enforce_rate_limit)],
+)
+def feedback(
+    session_id: str, message_id: str, payload: FeedbackRequest, owner: str = Depends(require_token)
+):
+    _validate_session_id(session_id)
+    value = {"rating": payload.rating, "note": payload.note.strip()} if payload.rating else None
+    try:
+        if not store.set_feedback(
+            session_id, message_id, value, owner=owner, revision=payload.expected_revision
+        ):
+            raise HTTPException(404, "回答不存在")
+    except store.Conflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"feedback": value}
 
 
 @app.get("/sessions")

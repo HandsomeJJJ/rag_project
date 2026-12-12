@@ -121,6 +121,36 @@ export function useChat(api, onCommit) {
     await readSession(active.value.session_id, current.signal, draft.value?.answer.trace);
   }
 
+  async function rate(id, rating, note = '') {
+    const session = active.value;
+    const target = session?.messages?.find(message => message.id === id && message.role === 'assistant');
+    if (!target || busy.value || loading.value || refreshRequired.value) {
+      throw new Error('请在当前会话加载完成后再反馈');
+    }
+    const endpoint = sessionPath(session.session_id) + '/messages/' + encodeURIComponent(id) + '/feedback';
+    const visible = () => active.value?.session_id === session.session_id && active.value.messages?.includes(target);
+    let result;
+    try {
+      result = await api.request(endpoint, {
+        method: 'POST', json: { rating, note: rating ? note.trim() : '', expected_revision: session.revision },
+      });
+    } catch (err) {
+      if (!visible()) return false;
+      if (err.status === 409 && !busy.value && !loading.value) {
+        refreshRequired.value = true;
+        error.value = '会话有更新，请刷新后核对回答并重新提交反馈。';
+      }
+      throw err;
+    }
+    // 用户可在等待期间切换会话，或重新生成同一问题。此时不再修改界面快照。
+    if (!visible()) return false;
+    active.value = {
+      ...active.value,
+      messages: active.value.messages.map(message => message === target ? { ...message, feedback: result.feedback } : message),
+    };
+    return true;
+  }
+
   async function send(replaceId = null) {
     if (busy.value || loading.value || refreshRequired.value) return;
     const session = active.value;
@@ -195,6 +225,6 @@ export function useChat(api, onCommit) {
 
   return {
     active, busy, loading, messages, question, error, refreshRequired,
-    select, newChat, forget, reset, send, stop, refresh,
+    select, newChat, forget, reset, send, stop, refresh, rate,
   };
 }

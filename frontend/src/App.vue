@@ -1,8 +1,8 @@
 <script setup>
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue';
 import {
-  ArrowDown, ArrowUpRight, BookOpen, BriefcaseBusiness, Check, CircleAlert,
-  GraduationCap, LoaderCircle, Menu, PanelLeftOpen, Settings, SquarePen, X,
+  ArrowDown, ArrowUpRight, BookOpen, BookOpenText, BriefcaseBusiness, Check, CircleAlert,
+  Download, GraduationCap, LoaderCircle, Menu, PanelLeftOpen, RefreshCw, Settings, SquarePen, X,
 } from 'lucide-vue-next';
 import { createApi } from './api.js';
 import { useChat } from './useChat.js';
@@ -11,13 +11,24 @@ import SessionSidebar from './SessionSidebar.vue';
 import Message from './Message.vue';
 import Composer from './Composer.vue';
 import Modal from './Modal.vue';
+import LibraryModal from './LibraryModal.vue';
+import { articleQuestion } from './library.js';
+import { downloadTranscript } from './export.js';
 import justice from './justice.svg';
 
 const examples = [
   { icon: BriefcaseBusiness, label: '劳动权益', text: '试用期被辞退，有补偿吗？' },
   { icon: GraduationCap, label: '教育权益', text: '不服学校处分，如何申诉？' },
   { icon: BookOpen, label: '法条查询', text: '如何理解《刑法》第二十条？' },
+  { icon: BriefcaseBusiness, label: '工资支付', text: '单位能用实物代替工资吗？' },
+  { icon: GraduationCap, label: '学生资助', text: '家里经济困难，学费怎么办？' },
+  { icon: BookOpen, label: '条文对照', text: '对比《劳动法》第36条至第38条。' },
+  { icon: BriefcaseBusiness, label: '劳动争议', text: '发生劳动争议，可以直接仲裁吗？' },
+  { icon: GraduationCap, label: '教育制度', text: '义务教育需要读几年？' },
+  { icon: BookOpen, label: '法条查询', text: '《教育法》第43条有哪些规定？' },
 ];
+const exampleStart = ref(0);
+const suggestions = computed(() => examples.slice(exampleStart.value, exampleStart.value + 3));
 const api = createApi();
 const { status } = api;
 const labels = { connecting: '连接中', connected: '已连接', unauthorized: '设置令牌', offline: '未连接' };
@@ -39,6 +50,8 @@ const collapsed = ref(false);
 const drawer = ref(false);
 const showingSidebar = computed(() => mobile.value ? drawer.value : !collapsed.value);
 const settings = ref(false);
+const library = ref(false);
+const citation = ref(null);
 const token = ref('');
 const credentialError = ref('');
 const connecting = ref(false);
@@ -76,6 +89,10 @@ function shortcuts(e) {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     openSidebar(true);
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === '/' && status.value === 'connected') {
+    e.preventDefault();
+    showLibrary();
   }
 }
 
@@ -130,6 +147,29 @@ function chooseExample(example) {
   if (next.length > 20000) return notice('问题太长，请精简后再添加示例。', 'error');
   question.value = next;
   nextTick(() => composer.value.focus());
+}
+function showLibrary(item = null) {
+  drawer.value = false;
+  sidebar.value.closeMenu();
+  citation.value = item;
+  library.value = true;
+}
+function askAbout(item) {
+  if (!canSend.value) return;
+  const next = articleQuestion(item, question.value);
+  library.value = false;
+  citation.value = null;
+  if (next.length > 20000) return notice('问题太长，请精简后再添加法条。', 'error');
+  question.value = next;
+  nextTick(() => composer.value.focus());
+}
+function exportChat() {
+  try {
+    downloadTranscript(active.value);
+    notice('已生成会话 TXT，包含引用与核验提示。');
+  } catch {
+    notice('无法导出会话，请检查浏览器下载设置。', 'error');
+  }
 }
 async function submit(replaceId) {
   if (!canSend.value) return;
@@ -220,11 +260,15 @@ onBeforeUnmount(() => {
           <Menu v-if="mobile" /><PanelLeftOpen v-else />
         </button>
         <h1 :title="active?.title">{{ active?.title || '新会话' }}</h1>
+        <button class="find-law" title="查法条（Ctrl / 或 ⌘ /）" aria-haspopup="dialog"
+          :disabled="status !== 'connected'" @click="showLibrary()"><BookOpenText />查法条</button>
+        <button v-if="active?.messages?.length" class="icon-btn export-btn" title="导出会话（TXT）"
+          aria-label="导出会话" :disabled="busy || loading || refreshRequired" @click="exportChat"><Download /></button>
         <button v-if="!showingSidebar || mobile" class="icon-btn" title="新建会话"
           aria-label="新建会话" @click="select()"><SquarePen /></button>
         <button class="settings-btn" :class="status" :disabled="busy || pending || uploading || connecting"
           title="连接设置" :aria-label="labels[status] + '，连接设置'" @click="showSettings">
-          <span class="dot"></span>{{ labels[status] }}<Settings />
+          <span class="dot"></span><span class="status-label">{{ labels[status] }}</span><Settings />
         </button>
       </header>
 
@@ -243,7 +287,8 @@ onBeforeUnmount(() => {
           </div>
           <div v-else class="messages content-width">
             <Message v-for="message in messages" :key="[active?.session_id, message.id].join(':')"
-              :message="message" :disabled="!canSend" @regenerate="submit" @error="notice($event, 'error')" />
+              :message="message" :rate="chat.rate" :disabled="!canSend" @regenerate="submit"
+              @notice="notice" @inspect="showLibrary" @error="notice($event, 'error')" />
           </div>
         </section>
 
@@ -262,8 +307,12 @@ onBeforeUnmount(() => {
           </div>
           <Composer ref="composer" v-model="question" :busy="busy" :welcome="welcome"
             :loading="loading" :disabled="!canSend" @submit="submit()" @stop="stop" />
-          <div v-if="welcome" class="suggestions" aria-label="提问示例">
-            <button v-for="example in examples" :key="example.label" @click="chooseExample(example)">
+          <div v-if="welcome" class="suggestion-header">
+            <span>试试这样问</span>
+            <button @click="exampleStart = (exampleStart + 3) % examples.length"><RefreshCw />换一组</button>
+          </div>
+          <div v-if="welcome" class="suggestions" aria-label="提问示例" aria-live="polite">
+            <button v-for="example in suggestions" :key="example.text" @click="chooseExample(example)">
               <component :is="example.icon" /><strong>{{ example.label }}</strong>
               <span>{{ example.text }}</span><ArrowUpRight class="example-arrow" />
             </button>
@@ -272,6 +321,8 @@ onBeforeUnmount(() => {
       </div>
       <footer>AI 生成的内容仅供参考，不构成法律意见</footer>
     </main>
+    <LibraryModal v-if="library" :api="api" :citation="citation" :disabled="!canSend"
+      @dismiss="library = false; citation = null" @quote="askAbout" />
     <Modal v-if="settings" title="连接设置" :locked="connecting" @dismiss="settings = false; token = ''">
       <form @submit.prevent="connect(token)">
         <label>访问令牌<input v-model="token" type="password" autocomplete="off" autofocus

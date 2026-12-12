@@ -1,0 +1,79 @@
+[
+  {
+    "name": "民法典",
+    "revision_date": "2020-05-28",
+    "effective_date": "2021-01-01",
+    "count": 1260,
+    "last": 1260,
+    "url": "https://fgk.chinatax.gov.cn/zcfgk/c100009/c5212250/content.html",
+    "digest": "9c9ba120e621951d924f54437a737d82be11c81712bc69bead727ce82949322a"
+  },
+  {
+    "name": "劳动合同法",
+    "revision_date": "2012-12-28",
+    "effective_date": "2013-07-01",
+    "count": 98,
+    "last": 98,
+    "url": "https://fgk.chinatax.gov.cn/zcfgk/c100009/c5193025/content.html",
+    "digest": "8958f0035c2728ca7d8f60b6be185c68df01a46fb5a666f8c19c6fdaeec2bcd7",
+    "effective_url": "https://policy.mofcom.gov.cn/claw/clawContent.shtml?id=4261"
+  },
+  {
+    "name": "劳动争议调解仲裁法",
+    "revision_date": "2007-12-29",
+    "effective_date": "2008-05-01",
+    "count": 54,
+    "last": 54,
+    "url": "https://chinajob.mohrss.gov.cn/c/2022-07-15/356212.shtml",
+    "digest": "fa7487471a7b040f47fff336688d12be179031ea0e0cd7728238744e094ba1ab"
+  },
+  {
+    "name": "劳动争议司法解释（二）",
+    "revision_date": "2025-02-17",
+    "effective_date": "2025-09-01",
+    "count": 21,
+    "last": 21,
+    "url": "https://www.court.gov.cn/zixun/xiangqing/472691.html",
+    "digest": "586d8ef9472d009c62fb89a298a979f3d4c4cc1bd684429dcf03b5edf5a7f3e9"
+  },
+  {
+    "name": "义务教育法",
+    "revision_date": "2018-12-29",
+    "effective_date": "2018-12-29",
+    "count": 63,
+    "last": 63,
+    "url": "https://www.moe.gov.cn/jyb_sjzl/sjzl_zcfg/zcfg_jyfl/202110/t20211029_575949.html",
+    "digest": "4fe303628c07f538f2d10fbf962333592a859c8c556e7aac09475dcb1a11109f",
+    "effective_url": "https://www.beijing.gov.cn/zhengce/zhengcefagui/qtwj/201912/t20191211_1055760.html"
+  },
+  {
+    "name": "刑法",
+    "revision_date": "2023-12-29",
+    "effective_date": "2024-03-01",
+    "count": 505,
+    "last": 452,
+    "url": "https://fgk.chinatax.gov.cn/zcfgk/c100009/c5212248/content.html",
+    "digest": "d6d3ede5c389f483250ca34d46cfad191b2ce95d8d67d11c0d306f4a07480069",
+    "effective_url": "https://www.spp.gov.cn/spp/tt/202312/t20231229_638793.shtml"
+  },
+  {
+    "name": "教育法",
+    "revision_date": "2021-04-29",
+    "effective_date": "2021-04-30",
+    "count": 86,
+    "last": 86,
+    "url": "https://www.moe.gov.cn/jyb_sjzl/sjzl_zcfg/zcfg_jyfl/202107/t20210730_547843.html",
+    "digest": "db3d72d002c3da69f8cd2249dcdda574c4c9bcc8907357d35f96b7bee9f2f721",
+    "effective_url": "https://www.moe.gov.cn/jyb_xxgk/moe_1777/moe_1778/202104/t20210430_529302.html"
+  },
+  {
+    "name": "劳动法",
+    "revision_date": "2018-12-29",
+    "effective_date": "2018-12-29",
+    "count": 107,
+    "last": 107,
+    "url": "https://www.samr.gov.cn/zw/zfxxgk/fdzdgknr/bgt/art/2023/art_d9aa750028b14b99a776cb93726a360d.html",
+    "digest": "4e8798c5d424af49ceb23781e36957064d7ffece3c34fd80614aa41e982dd6be",
+    "effective_url": "https://www.beijing.gov.cn/zhengce/zhengcefagui/qtwj/201912/t20191211_1055760.html"
+  }
+]

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Callable, Sequence
 from urllib.parse import urlparse
@@ -59,10 +60,10 @@ def _parse_results(payload: object, total: int) -> list[tuple[int, float]]:
             continue
         try:
             idx = int(index)
-            value = float(score) if score is not None else 0.0
-        except (TypeError, ValueError):
+            value = float(score)
+        except (TypeError, ValueError, OverflowError):
             continue
-        if 0 <= idx < total:
+        if 0 <= idx < total and math.isfinite(value):
             scored.append((idx, value))
     return scored
 

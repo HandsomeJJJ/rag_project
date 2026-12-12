@@ -72,7 +72,7 @@ def _import_legacy(db, directory):
 
 def _initialize(db, directory):
     # 多个 worker 同时首次启动时，只有得到写锁的进程负责迁移。
-    if db.execute("PRAGMA user_version").fetchone()[0]:
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
         return
     db.execute("BEGIN IMMEDIATE")
     if not db.execute("PRAGMA user_version").fetchone()[0]:
@@ -90,7 +90,9 @@ def _initialize(db, directory):
             FOREIGN KEY(owner,session_id) REFERENCES sessions(owner,session_id) ON DELETE CASCADE)""")
         db.execute("CREATE INDEX turns ON messages(owner,session_id,seq)")
         _import_legacy(db, directory)
-        db.execute("PRAGMA user_version=1")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+        db.execute("ALTER TABLE messages ADD COLUMN feedback TEXT")
+        db.execute("PRAGMA user_version=2")
     db.commit()
 
 
@@ -155,15 +157,35 @@ def get_session(sid, *, owner="local", detail=True):
         if detail:
             result["messages"] = []
             for message in db.execute(
-                """SELECT id,role,content,sources FROM messages
+                """SELECT id,role,content,sources,feedback FROM messages
                         WHERE owner=? AND session_id=? ORDER BY seq""",
                 (owner, sid),
             ):
                 item = dict(message)
                 if message["sources"]:
                     item["sources"] = json.loads(message["sources"])
+                if message["feedback"]:
+                    item["feedback"] = json.loads(message["feedback"])
                 result["messages"].append(item)
         return result
+
+
+def set_feedback(sid, mid, feedback, *, owner="local", revision=None):
+    """反馈不进入模型上下文，重生成时清除对应旧回答的反馈。"""
+    validate_id(sid)
+    with _connection(write=True) as db:
+        if revision is not None:
+            session = db.execute(
+                "SELECT revision FROM sessions WHERE owner=? AND session_id=?", (owner, sid)
+            ).fetchone()
+            if session and session["revision"] != revision:
+                raise Conflict("回答已变化，请刷新会话后重试")
+        result = db.execute(
+            """UPDATE messages SET feedback=? WHERE owner=? AND session_id=?
+               AND id=? AND role='assistant'""",
+            (json.dumps(feedback, ensure_ascii=False) if feedback else None, owner, sid, mid),
+        )
+        return bool(result.rowcount)
 
 
 def update_session(sid, *, owner="local", title=None, pinned=None):
@@ -233,7 +255,7 @@ def commit_turn(
         if replace_id:
             _, seq = _target(db, *key, replace_id, question)
             db.execute(
-                "UPDATE messages SET content=?,sources=? WHERE seq=?",
+                "UPDATE messages SET content=?,sources=?,feedback=NULL WHERE seq=?",
                 (answer, json.dumps(sources, ensure_ascii=False), seq),
             )
             if seq <= row["summary_seq"]:

@@ -227,7 +227,11 @@ class TestIndexIntegration(unittest.TestCase):
         self.writer.upload_by_str("第一条 乙", "劳动法.txt")
         self.assertEqual(len(self.service.retrieve("乙")), 2)
         with patch.object(config, "retrieval_source_filter", "教育法.txt"):
-            for query in ("《劳动法》第一条", "乙", "《教育法》第一条"):
+            # 过滤范围内缺少目标法时，不能拿另一部法律的同号条文作答。
+            hits, metrics = self.service.retrieve_with_metrics("《劳动法》第一条")
+            self.assertFalse(hits)
+            self.assertEqual(metrics["evidence_issue"], "unknown_law")
+            for query in ("乙", "《教育法》第一条"):
                 self.assertEqual(
                     [d.metadata["source"] for d in self.service.retrieve(query)], ["教育法.txt"]
                 )

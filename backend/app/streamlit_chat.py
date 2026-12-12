@@ -26,11 +26,22 @@ def select_session(sid=None):
 def display_sources(sources):
     if not sources:
         return
+    for issue in sources.get("warnings", []):
+        st.warning(issue)
     if sources.get("cited"):
         with st.expander("引用条文"):
             for ref in sources["cited"]:
                 st.write(f"《{ref['law_name']}》{ref['article']} · {ref['source']}")
-                st.text(ref["preview"])
+                st.text(ref.get("text") or ref["preview"])
+                st.caption(
+                    " · ".join(
+                        filter(
+                            None, (ref.get("status"), ref.get("revision_date"), ref.get("source"))
+                        )
+                    )
+                )
+                if ref.get("source_url"):
+                    st.link_button("查看来源", ref["source_url"])
     for ref in sources.get("unresolved", []):
         st.caption(f"待核实 · {ref['law_name']}{ref['article']} · {ref['reason']}")
 

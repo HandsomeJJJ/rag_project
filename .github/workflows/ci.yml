@@ -28,7 +28,10 @@ jobs:
           python -m coverage run --branch --source=api,agent,core,generation,infra,ingestion,memory,retrieval,servers -m unittest discover -s test -p "test_*.py" -v
           python -m coverage report
       - name: Corpus regression
-        run: python test/evaluate_retrieval.py
+        run: |
+          python test/evaluate_retrieval.py
+          python test/evaluate_retrieval.py --stress
+          python test/quality_eval.py
       - name: Compose configuration
         working-directory: .
         run: cp .env.example .env && docker compose config -q

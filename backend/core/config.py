@@ -90,3 +90,6 @@ rate_limit_enabled = True
 rate_limit_rps = 5  # 每个来源每秒请求数
 rate_limit_burst = 10  # 令牌桶容量
 request_trace_enabled = os.getenv("RAG_TRACE", "1") != "0"  # 每请求输出一行结构化 trace（JSON）
+
+# 默认只做本地核验，显式开启才会把本轮回答及证据发给轻量模型复核。
+answer_review_enabled = os.getenv("ANSWER_REVIEW_ENABLED", "0") == "1"

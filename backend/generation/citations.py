@@ -6,6 +6,7 @@ from typing import Any
 
 from langchain_core.documents import Document
 
+from ingestion.versions import source_metadata
 from retrieval.articles import article_offsets, doc_identity, law_of, mentions
 
 
@@ -18,9 +19,8 @@ def extract_citations(answer: str, docs: list[Document]) -> dict[str, Any]:
     references = [
         {
             "article": d.metadata.get("article_no", ""),
-            "source": d.metadata.get("source", ""),
+            **source_metadata(d.metadata),
             "law_name": law_of(d),
-            "version": d.metadata.get("version", ""),
             "chunk_id": doc_identity(d),
             "evidence_index": i + 1,
             "cited": False,
@@ -55,7 +55,28 @@ def extract_citations(answer: str, docs: list[Document]) -> dict[str, Any]:
         refs["cited"] = True
         doc = docs[i]
         offset = offsets[i][mention.key]
-        end = min([n for n in offsets[i].values() if n > offset] + [offset + 120])
+        end = min([n for n in offsets[i].values() if n > offset] + [len(doc.page_content)])
+        body = doc.page_content[offset:end].strip()
+        total = doc.metadata.get("article_piece_total", 1)
+        partial = bool(doc.metadata.get("evidence_truncated"))
+        if total > 1:
+            pieces = {
+                d.metadata.get("article_piece", 1): d.page_content
+                for j, d in enumerate(docs)
+                if references[j]["source"] == refs["source"]
+                and references[j]["version"] == refs["version"]
+                and mention.key in offsets[j]
+            }
+            body = "\n".join(pieces[j] for j in sorted(pieces))
+            if len(pieces) != total:
+                partial = True
+                unresolved.append(
+                    {
+                        "law_name": refs["law_name"],
+                        "article": mention.token,
+                        "reason": "仅检索到部分分片，请查看完整条文",
+                    }
+                )
         citations.append(
             {
                 **refs,
@@ -63,7 +84,9 @@ def extract_citations(answer: str, docs: list[Document]) -> dict[str, Any]:
                 "chapter": doc.metadata.get("chapter", ""),
                 "section": doc.metadata.get("section", ""),
                 "expanded": bool(doc.metadata.get("expanded", False)),
-                "preview": doc.page_content[offset:end].strip().replace("\n", " "),
+                "text": "" if partial else body,
+                "partial": partial,
+                "preview": body[:120].replace("\n", " "),
             }
         )
     payload = {"cited": citations, "references": references}

@@ -281,7 +281,7 @@ class TestAgentStream(unittest.TestCase):
             try:
                 self.assertTrue(release.wait(timeout=2), "检索阻塞了事件循环")
                 time.sleep(0.02)
-                return []
+                return service.hybrid_retriever.docs
             finally:
                 with lock:
                     active -= 1
