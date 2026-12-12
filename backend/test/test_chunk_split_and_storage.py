@@ -1,4 +1,4 @@
-"""超长条二级切分与会话存储（原子写 + 锁文件）的离线测试。"""
+"""超长条二级切分与会话存储（SQLite 事务）的离线测试。"""
 
 import json
 import os
@@ -10,7 +10,9 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from langchain_core.messages import HumanMessage
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
 
 from core import config
 from ingestion.legal_chunker import build_chunks_from_article_units, split_long_article
@@ -70,39 +72,122 @@ class TestAtomicHistoryStorage(unittest.TestCase):
         config.chat_history_directory = self._backup
         self._tmp.cleanup()
 
-    def test_write_leaves_no_temp_files_and_is_readable(self):
-        path = os.path.join(self._tmp.name, "chat_writer")
-        hs._atomic_write(path, json.dumps([{"type": "human", "data": {"content": "x"}}]))
-        self.assertTrue(os.path.exists(path))
-        leftovers = [n for n in os.listdir(self._tmp.name) if ".tmp" in n]
-        self.assertEqual(leftovers, [])
-        with open(path, encoding="utf-8") as f:
-            self.assertEqual(json.load(f)[0]["type"], "human")
+    def test_legacy_import_once_with_metadata(self):
+        base = Path(self._tmp.name)
+        path = base / "chat_legacy"
+        path.write_text(json.dumps([{"type": "human", "data": {"content": "旧问题"}}]))
+        (base / "chat_legacy.lock").touch()
+        (base / "chat_legacy.tmp").touch()
+        (base / ".session_meta.json").write_text(
+            json.dumps({"chat_legacy": {"pinned": True, "title": "旧标题"}})
+        )
+        self.assertEqual(len(hs.list_sessions()), 1)
+        session = hs.get_session(path.name)
+        self.assertTrue(session["pinned"])
+        self.assertEqual(session["title"], "旧标题")
+        self.assertEqual(session["messages"][0]["content"], "旧问题")
+        self.assertTrue(hs.delete_history(path.name))
+        self.assertEqual(hs.list_sessions(), [])
+        self.assertTrue(path.exists())
 
-    def test_lock_files_do_not_appear_as_sessions(self):
-        history = hs.FileChatMessageHistory("chat_lockdemo", self._tmp.name)
-        history.add_messages([HumanMessage(content="第一条消息")])
-        sessions = hs.list_session_ids()
-        self.assertEqual(sessions, ["chat_lockdemo"])
-        self.assertTrue(os.path.exists(os.path.join(self._tmp.name, "chat_lockdemo.lock")))
+    def test_invalid_id_and_symlinks_are_ignored(self):
+        base = Path(self._tmp.name)
+        (base / "hidden").write_text("invalid")
+        (base / "chat_link").symlink_to(base / "hidden")
+        self.assertEqual(hs.list_sessions(), [])
+        for sid in ["bad", "chat_bad.lock", "chat_a/b"]:
+            with self.assertRaises(ValueError):
+                hs.delete_history(sid)
+        self.assertTrue((base / "hidden").exists())
 
-    def test_repeated_adds_keep_single_valid_json_document(self):
-        history = hs.FileChatMessageHistory("chat_twice", self._tmp.name)
-        history.add_messages([HumanMessage(content="甲")])
-        history.add_messages([HumanMessage(content="乙")])
-        with open(os.path.join(self._tmp.name, "chat_twice"), encoding="utf-8") as f:
-            payload = json.load(f)
-        self.assertIsInstance(payload, list)
-        self.assertGreaterEqual(len(payload), 2)
+    def test_list_500_sessions_reads_one_page_without_messages(self):
+        with hs._connection(write=True) as db:
+            db.executemany(
+                """INSERT INTO sessions(owner,session_id,title,updated_at,revision)
+                   VALUES ('local',?,?,?,1)""",
+                ((f"chat_{i}", f"会话 {i}", i) for i in range(500)),
+            )
+            for i in range(500):
+                hs._insert(db, "local", f"chat_{i}", "user", "原始问题")
+                hs._insert(db, "local", f"chat_{i}", "assistant", "完整回答")
+        queries = []
+        connect = hs.sqlite3.connect
 
-    def test_delete_removes_history_and_lock(self):
-        history = hs.FileChatMessageHistory("chat_gone", self._tmp.name)
-        history.add_messages([HumanMessage(content="删我")])
-        hs.delete_history("chat_gone")
-        directory = self._tmp.name
-        self.assertFalse(os.path.exists(os.path.join(directory, "chat_gone")))
-        self.assertFalse(os.path.exists(os.path.join(directory, "chat_gone.lock")))
-        self.assertNotIn("chat_gone", hs.list_session_ids())
+        def traced(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connection.set_trace_callback(queries.append)
+            return connection
+
+        with patch.object(hs.sqlite3, "connect", side_effect=traced):
+            page = hs.list_sessions(offset=30)
+        self.assertEqual(len(page), 30)
+        self.assertEqual(page[0]["session_id"], "chat_469")
+        self.assertNotIn("messages", page[0])
+        selects = [q for q in queries if q.strip().upper().startswith("SELECT")]
+        self.assertEqual(len(selects), 1)
+        self.assertNotIn("messages", selects[0].lower())
+
+    def test_concurrent_append_one_conflict_then_retry(self):
+        def add(i):
+            try:
+                hs.commit_turn("chat_one", f"Q{i}", f"A{i}", {}, expected_revision=0)
+                return None
+            except hs.Conflict:
+                return i
+
+        with ThreadPoolExecutor(2) as pool:
+            conflicts = [x for x in pool.map(add, [1, 2]) if x]
+        self.assertEqual(len(conflicts), 1)
+        i = conflicts[0]
+        hs.commit_turn("chat_one", f"Q{i}", f"A{i}", {}, expected_revision=1)
+        self.assertEqual(len(hs.get_session("chat_one")["messages"]), 4)
+        with ThreadPoolExecutor(2) as pool:
+            updates = [
+                pool.submit(hs.update_session, "chat_one", title="title"),
+                pool.submit(hs.update_session, "chat_one", pinned=True),
+            ]
+            self.assertTrue(all(x.result() for x in updates))
+        self.assertTrue(hs.get_session("chat_one")["pinned"])
+        self.assertEqual(hs.get_session("chat_one")["title"], "title")
+
+    def test_delete_wins_over_late_commit(self):
+        hs.commit_turn("chat_one", "Q", "A", {}, expected_revision=0)
+        hs.delete_history("chat_one")
+        with self.assertRaises(hs.Conflict):
+            hs.commit_turn("chat_one", "Q", "late", {}, expected_revision=1)
+        self.assertIsNone(hs.get_session("chat_one"))
+
+    def test_commit_rolls_back_both_messages_on_error(self):
+        with self.assertRaises(TypeError):
+            hs.commit_turn("chat_bad", "Q", "A", {"bad": object()}, expected_revision=0)
+        self.assertIsNone(hs.get_session("chat_bad"))
+
+    def test_incremental_summary_and_regen_invalidation(self):
+        with patch.object(hs, "_summarize_messages", return_value="摘要") as summarize:
+            for i in range(8):
+                hs.commit_turn("chat_long", f"Q{i}", f"A{i}", {}, expected_revision=i)
+                context, revision = hs.load_context("chat_long")
+                self.assertEqual(revision, i + 1)
+                self.assertEqual(len(hs.get_session("chat_long")["messages"]), 2 * (i + 1))
+                if i == 3:
+                    self.assertEqual(len(context), 8)
+                    summarize.assert_not_called()
+                if i == 4:
+                    self.assertTrue(hs._is_summary_message(context[0]))
+                    self.assertEqual(len(context), 7)
+            self.assertEqual(summarize.call_count, 2)
+            self.assertEqual(
+                [[m.content for m in call.args[0]] for call in summarize.call_args_list],
+                [["Q0", "A0", "Q1", "A1"], ["Q2", "A2", "Q3", "A3"]],
+            )
+            hs.load_context("chat_long")
+            self.assertEqual(summarize.call_count, 2)
+            target = hs.get_session("chat_long")["messages"][1]["id"]
+            context, _ = hs.load_context("chat_long", replace_id=target, question="Q0")
+            self.assertEqual(context, [])
+            hs.commit_turn("chat_long", "Q0", "updated", {}, replace_id=target, expected_revision=8)
+            hs.load_context("chat_long")
+            self.assertEqual(summarize.call_args.args[0][1].content, "updated")
 
 
 if __name__ == "__main__":

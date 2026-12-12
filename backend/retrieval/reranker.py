@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
-from typing import Callable, Sequence
+from collections.abc import Callable, Sequence
 from urllib.parse import urlparse
 
 import requests
@@ -15,9 +16,9 @@ from langchain_core.documents import Document
 
 from core import config
 
-DEFAULT_RERANK_URL = (
-    "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
-)
+logger = logging.getLogger(__name__)
+
+DEFAULT_RERANK_URL = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
 
 RerankFn = Callable[[str, list[Document], int], list[Document]]
 
@@ -30,7 +31,9 @@ def rerank_endpoint() -> str:
     if base:
         parsed = urlparse(base)
         if parsed.scheme and parsed.netloc:
-            return f"{parsed.scheme}://{parsed.netloc}/api/v1/services/rerank/text-rerank/text-rerank"
+            return (
+                f"{parsed.scheme}://{parsed.netloc}/api/v1/services/rerank/text-rerank/text-rerank"
+            )
     return DEFAULT_RERANK_URL
 
 
@@ -78,7 +81,7 @@ def rerank_documents(
 
     api_key = os.getenv("DASHSCOPE_API_KEY", "").strip()
     if not api_key:
-        print("[RERANK] 未配置 DASHSCOPE_API_KEY，跳过精排")
+        logger.warning("未配置 DASHSCOPE_API_KEY，跳过精排")
         return candidates[:top_n]
 
     body = {
@@ -99,11 +102,11 @@ def rerank_documents(
         response.raise_for_status()
         scored = _parse_results(response.json(), len(candidates))
     except Exception as exc:
-        print(f"[RERANK] 精排调用失败，保持 RRF 顺序: {type(exc).__name__}: {exc}")
+        logger.warning("精排调用失败，保持 RRF 顺序 (%s)", type(exc).__name__)
         return candidates[:top_n]
 
     if not scored:
-        print("[RERANK] 精排返回无法解析，保持 RRF 顺序")
+        logger.warning("精排返回无法解析，保持 RRF 顺序")
         return candidates[:top_n]
 
     ranked = sorted(scored, key=lambda pair: pair[1], reverse=True)
@@ -124,9 +127,7 @@ def rerank_documents(
         metadata = dict(candidates[idx].metadata or {})
         if idx in score_by_index:
             metadata["rerank_score"] = round(score_by_index[idx], 6)
-        annotated.append(
-            Document(page_content=candidates[idx].page_content, metadata=metadata)
-        )
+        annotated.append(Document(page_content=candidates[idx].page_content, metadata=metadata))
     return annotated[:top_n]
 
 
@@ -138,4 +139,5 @@ def build_rerank_fn() -> RerankFn | None:
     def _fn(query: str, docs: list[Document], top_n: int) -> list[Document]:
         return rerank_documents(query, docs, top_n)
 
+    _fn.requires_api_key = True
     return _fn

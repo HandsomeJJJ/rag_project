@@ -58,7 +58,9 @@ class TestMemoryCompression(unittest.TestCase):
 
     def test_summary_generated_when_rounds_reach_trigger(self):
         source = self._build_round_messages(rounds=8)
-        with patch("memory.history_store._summarize_messages", return_value="这是摘要") as mock_summary:
+        with patch(
+            "memory.history_store._summarize_messages", return_value="这是摘要"
+        ) as mock_summary:
             compressed = hs._compress_messages(source)
 
         self.assertTrue(any(hs._is_summary_message(m) for m in compressed))
@@ -93,6 +95,18 @@ class TestMemoryCompression(unittest.TestCase):
 
         self.assertTrue(len(summary) > 0)
         self.assertLessEqual(len(summary), config.memory_summary_max_chars)
+
+    def test_long_turn_is_clipped_only_for_model_and_keeps_both_ends(self):
+        original = "开头" + "细节" * 8000 + "结尾"
+        source = [HumanMessage(content=original), AIMessage(content="简答")]
+        context = hs._compress_messages(source)
+        self.assertLessEqual(
+            hs._estimate_messages_tokens(context), config.memory_history_max_tokens
+        )
+        self.assertTrue(context[0].content.startswith("开头"))
+        self.assertTrue(context[0].content.endswith("结尾"))
+        self.assertEqual(source[0].content, original)
+        self.assertEqual(context[1].content, "简答")
 
     def test_summary_tag_recognition(self):
         yes_msg = SystemMessage(content=f"{config.memory_summary_tag}\nabc")

@@ -1,100 +1,99 @@
+"""按版本增量写入，已完成的批次可复用，提交前的分块不会参与检索。"""
+
+from __future__ import annotations
+
 import hashlib
-import os
+from pathlib import Path
 
 from langchain_chroma import Chroma
 from langchain_community.embeddings import DashScopeEmbeddings
 
 from core import config
-from ingestion.legal_chunker import build_chunks_from_article_units, parse_legal_article_units
+from infra.catalog import Catalog
+from ingestion.legal_chunker import (
+    build_chunks_from_article_units,
+    parse_legal_article_units,
+)
 from ingestion.legal_preprocess import preprocess_legal_text
+from retrieval.articles import law_name
 
-# 由于 DashScope 对单次写入 Chroma 的文本数量有限制（上限为 10），因此需要分批写入。
-def add_texts_in_batches(chroma, texts, metadatas, batch_size: int = 10):
-	"""按 DashScope 允许的上限分批写入 Chroma。"""
-	if len(texts) != len(metadatas):
-		raise ValueError("texts 和 metadatas 数量必须一致")
+CHUNKER_VERSION = "legal-v2"
 
-	for start in range(0, len(texts), batch_size):
-		end = start + batch_size
-		chroma.add_texts(
-			texts[start:end],
-			metadatas=metadatas[start:end],
-		)
 
-# 通过 MD5 校验文本内容是否已经存在知识库中，避免重复入库。
-def check_md5(md5_str: str):
-	# 如果不存在，创建一个新的 MD5 文件，并返回 False，表示内容未入库。
-	if not os.path.exists(config.md5_path):
-		open(config.md5_path, "w", encoding="utf-8").close()
-		return False
+def add_texts_in_batches(chroma, texts, metadatas, batch_size: int = 10, *, ids=None):
+    if len(texts) != len(metadatas) or (ids is not None and len(ids) != len(texts)):
+        raise ValueError("texts、metadatas 和 ids 数量必须一致")
+    if not 1 <= batch_size <= 10:
+        raise ValueError("批量大小应为 1 至 10")
+    for start in range(0, len(texts), batch_size):
+        end = start + batch_size
+        kwargs = {} if ids is None else {"ids": ids[start:end]}
+        chroma.add_texts(texts[start:end], metadatas=metadatas[start:end], **kwargs)
 
-	for line in open(config.md5_path, "r", encoding="utf-8").readlines():
-		line = line.strip()
-		if line == md5_str:
-			return True
-	return False
 
-# 将新的 MD5 值追加写入文件，记录已经入库的文本内容。
-def save_md5(md5_str: str):
-	with open(config.md5_path, "a", encoding="utf-8") as f:
-		f.write(md5_str + "\n")
-
-# 计算输入字符串的 MD5 值，用于内容去重校验。
-def get_string_md5(input_str: str, encoding="utf-8"):
-	str_bytes = input_str.encode(encoding=encoding)
-	md5_obj = hashlib.md5()
-	md5_obj.update(str_bytes)
-	return md5_obj.hexdigest()
+def prepare_document(data: str, filename: str):
+    filename = Path(filename).name
+    if not filename or "\n" in filename or "\r" in filename:
+        raise ValueError("文件名无效")
+    name = law_name(filename, data)
+    text = preprocess_legal_text(data)
+    units = parse_legal_article_units(text)
+    chunks, metas = build_chunks_from_article_units(
+        units, max_chars=config.chunk_size, overlap_articles=config.chunk_overlap_articles
+    )
+    # 文本、法名、来源、切分与嵌入模型都参与版本号，避免不同版本相互覆盖。
+    identity = [
+        name,
+        filename,
+        CHUNKER_VERSION,
+        str(config.chunk_size),
+        str(config.chunk_overlap_articles),
+        config.embedding_model_name,
+        text,
+    ]
+    version = hashlib.sha256("\0".join(identity).encode()).hexdigest()
+    for i, meta in enumerate(metas):
+        meta.update(
+            source=filename,
+            law_name=name,
+            version=version,
+            chunk_id=f"{version}:{i}",
+            embedding_model=config.embedding_model_name,
+            chunker=CHUNKER_VERSION,
+        )
+    return chunks, metas
 
 
 class KnowledgeBaseService:
-	"""知识库入库服务。"""
+    def __init__(self, *, collection_name: str | None = None, embedding=None):
+        self.collection = collection_name or config.collection_name
+        self.catalog = Catalog(config.persist_directory, self.collection)
+        self.chroma = Chroma(
+            collection_name=self.collection,
+            embedding_function=embedding or DashScopeEmbeddings(model=config.embedding_model_name),
+            persist_directory=config.persist_directory,
+        )
 
-	def __init__(self):
-		os.makedirs(config.persist_directory, exist_ok=True)
-
-		self.chroma = Chroma(
-			collection_name=config.collection_name,
-			embedding_function=DashScopeEmbeddings(model=config.embedding_model_name),
-			persist_directory=config.persist_directory,
-		)
-		self.chunk_size = config.chunk_size
-		self.chunk_overlap_articles = config.chunk_overlap_articles
-
-	def upload_by_str(self, data: str, filename: str):
-		data = preprocess_legal_text(data)
-
-		md5_hex = get_string_md5(data)
-		if check_md5(md5_hex):
-			return "[Repeat] 内容已存在知识库"
-
-		article_units = parse_legal_article_units(data)
-		knowledge_chunks, metadata_list = build_chunks_from_article_units(
-			article_units=article_units,
-			max_chars=self.chunk_size,
-			overlap_articles=self.chunk_overlap_articles,
-		)
-
-		if not knowledge_chunks:
-			return "[Warn] 未解析到可入库的内容"
-
-		for metadata in metadata_list:
-			metadata["source"] = filename
-
-		add_texts_in_batches(
-			self.chroma,
-			knowledge_chunks,
-			metadata_list,
-			batch_size=10,
-		)
-		save_md5(md5_hex)
-		return "[Success]内容已经成功载入向量库"
-
-
-__all__ = [
-	"KnowledgeBaseService",
-	"add_texts_in_batches",
-	"check_md5",
-	"save_md5",
-	"get_string_md5",
-]
+    def upload_by_str(self, data: str, filename: str):
+        chunks, metas = prepare_document(data, filename)
+        if not chunks:
+            return "[Warn] 未解析到可入库的内容"
+        source, version = metas[0]["source"], metas[0]["version"]
+        ids = [m["chunk_id"] for m in metas]
+        with self.catalog.writer() as conn:
+            existing = set(self.chroma.get(where={"version": version}, include=[])["ids"])
+            expected = set(ids)
+            if existing == expected and dict(self.catalog.versions()).get(source) == version:
+                return "[Repeat] 内容已存在知识库"
+            missing = [i for i, cid in enumerate(ids) if cid not in existing]
+            add_texts_in_batches(
+                self.chroma,
+                [chunks[i] for i in missing],
+                [metas[i] for i in missing],
+                ids=[ids[i] for i in missing],
+            )
+            actual = set(self.chroma.get(where={"version": version}, include=[])["ids"])
+            if actual != expected:
+                raise RuntimeError("分块校验未通过，未切换版本")
+            self.catalog.publish(conn, source, version, config.embedding_model_name, len(ids))
+        return f"[Success] 已入库 {len(chunks)} 个分块，版本 {version[:12]}"

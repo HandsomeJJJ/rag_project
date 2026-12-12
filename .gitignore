@@ -23,11 +23,11 @@ pyrefly.toml
 *.bin
 *.pt
 *.pth
-chroma_db/          # Chroma 本地数据库
-                    # 注：chroma_db/chroma.sqlite3 早于本规则就已入库，仍被跟踪，
-                    # 所以每次起服务产生的 acquire_write 记账会让 git status 变脏；
-                    # 不想留脏就用 git checkout -- chroma_db/chroma.sqlite3 还原。
-
+# 运行时状态与本地配置
+/chroma_db/
+/chat_history/
+.env.*
+!.env.example
 md5.text
 
 # 测试与覆盖率产物
@@ -48,6 +48,4 @@ doc/**/*.txt
 doc/**/*.md
 doc/**/*.markdown
 
-# 会话存储的锁边车文件（运行时产生，不入库）
-chat_history/*.lock
-chat_history/*.tmp
+.ruff_cache/

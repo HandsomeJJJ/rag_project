@@ -7,70 +7,28 @@
 
 from __future__ import annotations
 
-import re
-from typing import Iterable
+from collections.abc import Iterable
 
 from langchain_core.documents import Document
 
-CN_DIGITS = {
-    "零": 0, "〇": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
-    "六": 6, "七": 7, "八": 8, "九": 9,
-}
-CN_MULTIPLIERS = {"十": 10, "百": 100, "千": 1000}
+from retrieval.articles import article_key, doc_identity
+from retrieval.articles import cn_number_to_int as cn_number_to_int
 
-ARTICLE_NUMBER_PATTERN = re.compile(r"第([一二三四五六七八九十百千零〇0-9]+)条")
-
-_SECTION_KEYS = ("source", "chapter", "section")
+_SECTION_KEYS = ("source", "version", "part", "chapter", "section")
 
 
-def cn_number_to_int(text: str) -> int | None:
-    """把中文数字（含混合阿拉伯数字）转成整数，无法解析返回 None。"""
-    raw = str(text or "").strip()
-    if not raw:
-        return None
-    if raw.isdigit():
-        return int(raw)
-
-    total = 0
-    current = 0
-    seen_any = False
-    for ch in raw:
-        if ch in CN_DIGITS:
-            current = CN_DIGITS[ch]
-            seen_any = True
-        elif ch in CN_MULTIPLIERS:
-            unit = CN_MULTIPLIERS[ch]
-            # "十五" => 1*10；"二十" => 2*10
-            total += (current if current else 1) * unit
-            current = 0
-            seen_any = True
-        else:
-            return None
-    if not seen_any:
-        return None
-    return total + current
+def scope_key(doc: Document) -> tuple[str, ...]:
+    return tuple(str(doc.metadata.get(field, "")) for field in _SECTION_KEYS)
 
 
 def article_number(doc: Document, key: str) -> int | None:
-    match = ARTICLE_NUMBER_PATTERN.search(str((doc.metadata or {}).get(key, "")))
-    if not match:
-        return None
-    return cn_number_to_int(match.group(1))
+    parsed = article_key(doc.metadata.get(key, ""))
+    return parsed[0] if parsed else None
 
 
-def scope_key(doc: Document) -> tuple[str, str, str]:
-    meta = doc.metadata or {}
-    return tuple(str(meta.get(field, "")) for field in _SECTION_KEYS)  # type: ignore[return-value]
-
-
-def _doc_identity(doc: Document) -> tuple:
-    meta = doc.metadata or {}
-    return (
-        str(meta.get("source", "")),
-        str(meta.get("article_no", "")),
-        str(meta.get("chunk_article_end", "")),
-        len(doc.page_content),
-    )
+def article_order(doc: Document) -> tuple:
+    number = article_key(doc.metadata.get("article_no", ""))
+    return scope_key(doc), number is None, number, int(doc.metadata.get("article_piece", 1))
 
 
 def build_scope_index(corpus: Iterable[Document]) -> dict[tuple, list[Document]]:
@@ -79,8 +37,7 @@ def build_scope_index(corpus: Iterable[Document]) -> dict[tuple, list[Document]]
     for doc in corpus:
         grouped.setdefault(scope_key(doc), []).append(doc)
     for docs in grouped.values():
-        docs.sort(key=lambda d: (article_number(d, "article_no") is None,
-                                 article_number(d, "article_no") or 0))
+        docs.sort(key=article_order)
     return grouped
 
 
@@ -89,20 +46,17 @@ def expand_with_neighbors(
     corpus: Iterable[Document],
     articles_per_side: int = 1,
     max_total_chars: int = 4000,
+    *,
+    index: dict[tuple, list[Document]] | None = None,
 ) -> list[Document]:
     """在证据预算内补齐每条命中的前后相邻 chunk，输出按条文顺序排列。"""
     if not hits:
         return []
 
-    corpus_docs = list(corpus)
-    if not corpus_docs:
-        return list(hits)
-
-    grouped = build_scope_index(corpus_docs)
-
-    selected: dict[tuple, Document] = {}
+    grouped = index if index is not None else build_scope_index(corpus)
+    selected: dict[str, Document] = {}
     for doc in hits:
-        selected[_doc_identity(doc)] = doc
+        selected[doc_identity(doc)] = doc
 
     used_chars = sum(len(doc.page_content) for doc in hits)
     per_side = max(0, int(articles_per_side))
@@ -113,7 +67,9 @@ def expand_with_neighbors(
         if len(siblings) <= 1:
             continue
         try:
-            pos = next(i for i, item in enumerate(siblings) if _doc_identity(item) == _doc_identity(doc))
+            pos = next(
+                i for i, item in enumerate(siblings) if doc_identity(item) == doc_identity(doc)
+            )
         except StopIteration:
             continue
 
@@ -125,7 +81,7 @@ def expand_with_neighbors(
             if target < 0 or target >= len(siblings):
                 continue
             neighbor = siblings[target]
-            identity = _doc_identity(neighbor)
+            identity = doc_identity(neighbor)
             if identity in selected:
                 continue
             if used_chars + len(neighbor.page_content) > max_total_chars:
@@ -135,12 +91,4 @@ def expand_with_neighbors(
             selected[identity] = Document(page_content=neighbor.page_content, metadata=metadata)
             used_chars += len(neighbor.page_content)
 
-    ordered = sorted(
-        selected.values(),
-        key=lambda d: (
-            scope_key(d),
-            article_number(d, "article_no") is None,
-            article_number(d, "article_no") or 0,
-        ),
-    )
-    return ordered
+    return sorted(selected.values(), key=article_order)

@@ -4,67 +4,91 @@ import asyncio
 import json
 import logging
 import os
-import re
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
-from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from core import config
+from core.access import authenticate, read_upload
 from generation.rag_service import RagService
 from ingestion.ingest_service import KnowledgeBaseService
-from memory.history_store import (
-    delete_history,
-    get_history,
-    get_session_metadata,
-    get_session_updated_at,
-    list_session_ids,
-    replace_history_message,
-    save_history_messages,
-    set_auto_session_title,
-    set_session_pinned,
-    set_session_title,
-)
+from memory import history_store as store
 
-logger = logging.getLogger("rag.api")
+logger = logging.getLogger("uvicorn.error.rag")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Create expensive RAG and ingestion services once per application process."""
-    app.state.rag_service = RagService()
-    app.state.knowledge_base_service = KnowledgeBaseService()
-    yield
-    # 释放长驻 MCP 子进程，避免容器里留下僵尸进程。
+    authenticate()  # 启动时校验令牌配置
+    rag = await asyncio.to_thread(RagService)
     try:
-        app.state.rag_service.shutdown()
-    except Exception:  # pragma: no cover - shutdown best effort
-        logger.warning("RagService shutdown failed", exc_info=True)
+        app.state.rag_service = rag
+        app.state.knowledge_base_service = await asyncio.to_thread(KnowledgeBaseService)
+        yield
+    finally:
+        await asyncio.to_thread(rag.shutdown)
 
 
-app = FastAPI(title="Legal RAG API", version="1.0.0", lifespan=lifespan)
+class UploadLimit:
+    """限制整个 multipart 请求，包括没有 Content-Length 的分段传输。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/upload" or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+        headers = Request(scope).headers
+        remaining = config.upload_max_bytes + 1024 * 1024
+        size = headers.get("content-length")
+        if size is not None and (not size.isdecimal() or len(size) > 16 or int(size) > remaining):
+            return await JSONResponse({"detail": "上传请求过大"}, status_code=413)(
+                scope, receive, send
+            )
+
+        async def bounded_receive():
+            nonlocal remaining
+            item = await receive()
+            remaining -= len(item.get("body", b""))
+            if remaining < 0:
+                raise HTTPException(413, "上传请求过大")
+            return item
+
+        return await self.app(scope, bounded_receive, send)
+
+
+app = FastAPI(title="Legal RAG API", version="2.0.0", lifespan=lifespan)
+app.add_middleware(UploadLimit)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in os.getenv(
-        "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
-    ).split(",") if origin.strip()],
+    allow_origins=[
+        origin.strip()
+        for origin in os.getenv(
+            "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+        ).split(",")
+        if origin.strip()
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Can-Upload"],
 )
 
 
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=20000)
     session_id: str | None = None
+    expected_revision: int | None = Field(default=None, ge=0)
+    regenerate_message_id: str | None = Field(default=None, min_length=1, max_length=128)
     regenerate_message_index: int | None = Field(default=None, ge=0)
 
 
@@ -84,10 +108,16 @@ class TokenBucket:
         self.capacity = max(1, int(burst))
         self._buckets: dict[str, tuple[float, float]] = {}
         self._lock = threading.Lock()
+        self._prune_at = 0.0
 
     def allow(self, key: str) -> bool:
         now = time.monotonic()
         with self._lock:
+            if now >= self._prune_at:
+                # 完全恢复的桶与新桶等价，避免长期保存不活跃来源。
+                expire = now - self.capacity / self.rate
+                self._buckets = {k: v for k, v in self._buckets.items() if v[1] > expire}
+                self._prune_at = now + 60
             tokens, last = self._buckets.get(key, (self.capacity, now))
             tokens = min(self.capacity, tokens + (now - last) * self.rate)
             if tokens < 1:
@@ -100,48 +130,36 @@ class TokenBucket:
 _rate_limiter = TokenBucket(config.rate_limit_rps, config.rate_limit_burst)
 
 
-def _client_key(request: Request) -> str:
-    return request.client.host if request.client else "anonymous"
-
-
-async def require_token(request: Request) -> None:
-    """环境变量设置后才生效的静态令牌鉴权；未设置时保持本机开发零摩擦。"""
-    expected = os.getenv(config.api_auth_enabled_env, "").strip()
-    if not expected:
-        return
+async def require_token(request: Request) -> str:
     header = request.headers.get("authorization", "")
-    api_key = request.headers.get("x-api-key", "")
-    provided = header.removeprefix("Bearer ").strip() if header else api_key.strip()
-    if not provided or provided != expected:
+    if header and not header.startswith("Bearer "):
+        raise HTTPException(401, "请使用 Bearer 令牌")
+    token = header.removeprefix("Bearer ") if header else request.headers.get("x-api-key", "")
+    owner = authenticate(token)
+    if owner is None:
         raise HTTPException(status_code=401, detail="缺少或错误的访问令牌")
+    return owner
 
 
-def enforce_rate_limit(request: Request) -> None:
-    if not bool(getattr(config, "rate_limit_enabled", False)):
+def enforce_rate_limit(request: Request, owner: str = Depends(require_token)) -> None:
+    if not config.rate_limit_enabled:
         return
-    if not _rate_limiter.allow(_client_key(request)):
+    key = owner if owner != "local" else (request.client.host if request.client else "anonymous")
+    if not _rate_limiter.allow(key):
         raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
 
 
-def _session_label(session_id: str) -> str:
-    metadata = get_session_metadata(session_id)
-    if metadata.get("title"):
-        return str(metadata["title"])
-    for message in get_history(session_id).messages:
-        if message.type == "human" and isinstance(message.content, str):
-            return message.content.strip().replace("\n", " ")[:28] or "新会话"
-    return "新会话"
+def _validate_session_id(sid):
+    try:
+        store.validate_id(sid)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
-def _validate_session_id(session_id: str) -> None:
-    if not re.fullmatch(r"chat_[A-Za-z0-9_-]{1,120}", session_id):
-        raise HTTPException(status_code=422, detail="session_id 格式无效")
-
-
-def _require_session(session_id: str) -> None:
-    _validate_session_id(session_id)
-    if session_id not in list_session_ids():
-        raise HTTPException(status_code=404, detail="会话不存在")
+def _require(result):
+    if not result:
+        raise HTTPException(404, "会话不存在")
+    return result
 
 
 def _trace(metrics: dict[str, Any]) -> None:
@@ -155,191 +173,202 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/sessions", dependencies=[Depends(require_token)])
-async def sessions() -> list[dict[str, Any]]:
-    try:
-        return [
-            {
-                "session_id": sid,
-                "title": _session_label(sid),
-                "pinned": bool(get_session_metadata(sid).get("pinned", False)),
-                "updated_at": datetime.fromtimestamp(
-                    get_session_updated_at(sid), timezone.utc
-                ).isoformat(),
-                "messages": [
-                    {"role": "user" if msg.type == "human" else "assistant", "content": str(msg.content)}
-                    for msg in get_history(sid).messages
-                    if not (msg.type == "system" and str(msg.content).startswith(config.memory_summary_tag))
-                    and msg.type in {"human", "ai"}
-                ],
-            }
-            for sid in list_session_ids()
-        ]
-    except Exception as exc:
-        logger.exception("Could not load chat sessions")
-        raise HTTPException(status_code=500, detail="无法读取会话列表") from exc
+@app.get("/sessions")
+def sessions(
+    response: Response,
+    limit: int = Query(30, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    q: str = Query("", max_length=80),
+    owner: str = Depends(require_token),
+):
+    response.headers["X-Can-Upload"] = "1" if owner == "local" else "0"
+    response.headers["Cache-Control"] = "no-store"
+    return store.list_sessions(owner=owner, limit=limit, offset=offset, q=q)
 
 
-@app.patch("/sessions/{session_id}", dependencies=[Depends(require_token)])
-async def rename_session(session_id: str, payload: RenameSessionRequest):
-    _require_session(session_id)
+@app.get("/sessions/{session_id}")
+def session_detail(session_id: str, response: Response, owner: str = Depends(require_token)):
+    _validate_session_id(session_id)
+    response.headers["Cache-Control"] = "no-store"
+    return _require(store.get_session(session_id, owner=owner))
+
+
+@app.patch("/sessions/{session_id}")
+def rename_session(
+    session_id: str, payload: RenameSessionRequest, owner: str = Depends(require_token)
+):
+    _validate_session_id(session_id)
     title = payload.title.strip()
     if not title:
-        raise HTTPException(status_code=422, detail="标题不能为空")
-    metadata = set_session_title(session_id, title, manual=True)
-    return {"session_id": session_id, "title": metadata["title"]}
+        raise HTTPException(422, "标题不能为空")
+    _require(store.update_session(session_id, title=title, owner=owner))
+    return {"session_id": session_id, "title": title}
 
 
-@app.delete("/sessions/{session_id}", dependencies=[Depends(require_token)])
-async def remove_session(session_id: str):
-    _require_session(session_id)
-    delete_history(session_id)
+@app.delete("/sessions/{session_id}")
+def remove_session(session_id: str, owner: str = Depends(require_token)):
+    _validate_session_id(session_id)
+    _require(store.delete_history(session_id, owner=owner))
     return {"session_id": session_id, "deleted": True}
 
 
-@app.post("/sessions/{session_id}/pin", dependencies=[Depends(require_token)])
-async def pin_session(session_id: str, payload: PinSessionRequest):
-    _require_session(session_id)
-    set_session_pinned(session_id, payload.pinned)
+@app.post("/sessions/{session_id}/pin")
+def pin_session(session_id: str, payload: PinSessionRequest, owner: str = Depends(require_token)):
+    _validate_session_id(session_id)
+    _require(store.update_session(session_id, pinned=payload.pinned, owner=owner))
     return {"session_id": session_id, "pinned": payload.pinned}
 
 
-@app.post("/chat", dependencies=[Depends(require_token), Depends(enforce_rate_limit)])
-async def chat(payload: ChatRequest, request: Request):
+def _prepare(payload, sid, question, owner):
+    index = payload.regenerate_message_index
+    mid = payload.regenerate_message_id
+    if index is not None and mid:
+        raise HTTPException(422, "请只指定一个目标回答")
+    replace = index is not None or bool(mid)
+    session = store.get_session(sid, owner=owner, detail=replace)
+    if replace or (payload.session_id and payload.expected_revision):
+        _require(session)
+    revision = session["revision"] if session else 0
+    if payload.expected_revision not in (None, revision):
+        raise HTTPException(409, "会话已变化，请刷新后重试")
+    if replace:
+        messages = session["messages"]
+        if index is None:
+            index = next((i for i, m in enumerate(messages) if m["id"] == mid), -1)
+        if (
+            index < 1
+            or index >= len(messages)
+            or messages[index]["role"] != "assistant"
+            or messages[index - 1]["role"] != "user"
+            or messages[index - 1]["content"].strip() != question
+        ):
+            raise HTTPException(409, "问题与目标回答不匹配，请刷新会话")
+        mid = messages[index]["id"]
+    return revision, mid
+
+
+def _event(kind, payload):
+    prefix = f"event: {kind}\n" if kind else ""
+    return prefix + "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+
+
+@app.post("/chat", dependencies=[Depends(enforce_rate_limit)])
+async def chat(payload: ChatRequest, request: Request, owner: str = Depends(require_token)):
     question = payload.question.strip()
     if not question:
-        raise HTTPException(status_code=422, detail="question 不能为空")
-    session_id = payload.session_id or f"chat_{uuid4().hex[:12]}"
-    _validate_session_id(session_id)
-    rag_service: RagService = request.app.state.rag_service
-
-    chain_session_id = session_id
-    replacement_index: int | None = None
-    if payload.regenerate_message_index is not None:
-        _require_session(session_id)
-        original_messages = list(get_history(session_id).messages)
-        visible_indexes = [
-            index for index, message in enumerate(original_messages)
-            if message.type in {"human", "ai"}
-        ]
-        visible_index = payload.regenerate_message_index
-        if visible_index >= len(visible_indexes):
-            raise HTTPException(status_code=409, detail="目标回答已不存在")
-        replacement_index = visible_indexes[visible_index]
-        target_answer = original_messages[replacement_index]
-        if target_answer.type != "ai":
-            raise HTTPException(status_code=409, detail="目标消息不是助手回答")
-        previous_user_index = next(
-            (index for index in reversed(visible_indexes[:visible_index])
-             if original_messages[index].type == "human"),
-            None,
-        )
-        if previous_user_index is None:
-            raise HTTPException(status_code=409, detail="找不到对应的问题")
-        previous_question = str(original_messages[previous_user_index].content).strip()
-        if previous_question != question:
-            raise HTTPException(status_code=409, detail="问题与目标回答不匹配")
-        # 用一次性临时会话承载"目标问题之前"的历史前缀，跑完即删。
-        chain_session_id = f"regen_{uuid4().hex}"
-        save_history_messages(
-            chain_session_id,
-            original_messages[:previous_user_index],
-            compress=False,
-            touch=False,
-        )
+        raise HTTPException(422, "question 不能为空")
+    sid = payload.session_id or f"chat_{uuid4().hex[:12]}"
+    _validate_session_id(sid)
+    revision, mid = await asyncio.to_thread(_prepare, payload, sid, question, owner)
+    service = request.app.state.rag_service
 
     async def event_stream():
         started = time.perf_counter()
-        sources_sink: list = []
-        metrics_sink: dict[str, Any] = {}
-        generated_parts: list[str] = []
-        aborted = False
+        citations, parts, stats = [], [], {}
+        metrics = {
+            "request_id": uuid4().hex,
+            "session_id": sid,
+            "regenerate": bool(mid),
+            "question_chars": len(question),
+            "aborted": False,
+        }
         try:
-            yield f"event: session\ndata: {json.dumps({'session_id': session_id}, ensure_ascii=False)}\n\n"
-            # 链本身是 async 生成器，这里直接在同一事件循环上逐块转发，
-            # 不再做 32 字切片，也不再需要工作线程与队列。
-            async for chunk in rag_service.chain.astream(
+            yield _event("session", {"session_id": sid})
+            history, current = await asyncio.to_thread(
+                store.load_context, sid, owner=owner, replace_id=mid, question=question
+            )
+            if current != revision:
+                raise store.Conflict("会话已变化，请刷新后重试")
+            stream = service._run_agent_stream(question, history, citations, stats)
+            async with aclosing(stream):
+                async for chunk in stream:
+                    if not chunk:
+                        continue
+                    if not parts:
+                        metrics["first_token_ms"] = round((time.perf_counter() - started) * 1000, 1)
+                    parts.append(str(chunk))
+                    yield _event("", {"content": str(chunk)})
+            answer = "".join(parts)
+            if not answer.strip():
+                yield _event("error", {"detail": "没有收到有效回答，原记录已保留"})
+                return
+            if await request.is_disconnected():
+                metrics["aborted"] = True
+                return
+            sources = citations[0] if citations else {"cited": [], "references": []}
+            message_id, new_revision = await asyncio.to_thread(
+                store.commit_turn,
+                sid,
+                question,
+                answer,
+                sources,
+                owner=owner,
+                expected_revision=revision,
+                replace_id=mid,
+            )
+            metrics.update(
                 {
-                    "input": question,
-                    "sources_sink": sources_sink,
-                    "metrics_sink": metrics_sink,
-                },
-                config.build_session_config(chain_session_id),
-            ):
-                text = str(chunk)
-                if not text:
-                    continue
-                generated_parts.append(text)
-                yield f"data: {json.dumps({'content': text}, ensure_ascii=False)}\n\n"
-
-            if replacement_index is not None:
-                replace_history_message(
-                    session_id, replacement_index, "".join(generated_parts)
-                )
-            else:
-                set_auto_session_title(session_id, question.replace("\n", " ")[:28])
-
-            citation_payload = sources_sink[0] if sources_sink else {"cited": [], "references": []}
-            yield f"event: sources\ndata: {json.dumps(citation_payload, ensure_ascii=False)}\n\n"
-
-            metrics = {
-                "session_id": session_id,
-                "regenerate": replacement_index is not None,
-                "question_chars": len(question),
-                "answer_chars": sum(len(part) for part in generated_parts),
-                "latency_ms": round((time.perf_counter() - started) * 1000, 1),
-                "aborted": aborted,
-                **metrics_sink,
-            }
-            _trace(metrics)
-            yield f"event: trace\ndata: {json.dumps(metrics, ensure_ascii=False)}\n\n"
-            yield "event: done\ndata: [DONE]\n\n"
-        except asyncio.CancelledError:
-            # 客户端点"停止"：生成器被丢弃，本轮问答不会写入历史（与旧实现不同，见手册）。
-            aborted = True
-            _trace(
-                {
-                    "session_id": session_id,
-                    "question_chars": len(question),
-                    "answer_chars": sum(len(part) for part in generated_parts),
-                    "latency_ms": round((time.perf_counter() - started) * 1000, 1),
-                    "aborted": True,
-                    **metrics_sink,
+                    key: value
+                    for key, value in stats.items()
+                    if key not in {"question", "search_query", "answer"}
                 }
             )
+            metrics.update(
+                message_id=message_id,
+                revision=new_revision,
+                answer_chars=len(answer),
+                latency_ms=round((time.perf_counter() - started) * 1000, 1),
+            )
+            yield _event("sources", sources)
+            yield _event("trace", metrics)
+            yield "event: done\ndata: [DONE]\n\n"
+        except (asyncio.CancelledError, GeneratorExit):
+            metrics["aborted"] = True
             raise
+        except store.Conflict as exc:
+            yield _event("error", {"status": 409, "detail": str(exc)})
         except Exception as exc:
-            logger.exception("RAG stream failed")
-            yield f"event: error\ndata: {json.dumps({'detail': '回答生成失败，请检查服务配置后重试'}, ensure_ascii=False)}\n\n"
+            logger.error(
+                "生成或保存失败 request_id=%s type=%s",
+                metrics["request_id"],
+                type(exc).__name__,
+            )
+            yield _event("error", {"detail": "生成或保存失败，请刷新会话后重试"})
         finally:
-            if replacement_index is not None:
-                delete_history(chain_session_id)
+            metrics.setdefault("latency_ms", round((time.perf_counter() - started) * 1000, 1))
+            metrics["committed"] = "revision" in metrics
+            _trace(metrics)
 
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
 
 
-@app.post("/upload", dependencies=[Depends(require_token), Depends(enforce_rate_limit)])
-async def upload(request: Request, file: UploadFile = File(...)):
-    if Path(file.filename or "").suffix.lower() != ".txt":
-        raise HTTPException(status_code=415, detail="目前仅支持 TXT 文件")
+@app.post("/upload", dependencies=[Depends(enforce_rate_limit)])
+async def upload(
+    request: Request, file: UploadFile = File(...), owner: str = Depends(require_token)
+):
+    if owner != "local":
+        raise HTTPException(403, "仅管理员可更新共享知识库")
+    filename = Path(file.filename or "").name
+    if Path(filename).suffix.lower() != ".txt":
+        raise HTTPException(415, "目前仅支持 TXT 文件")
+    if file.size is not None and file.size > config.upload_max_bytes:
+        raise HTTPException(413, "文件超过 20 MB 上限")
+    raw = await file.read(config.upload_max_bytes + 1)
+    if len(raw) > config.upload_max_bytes:
+        raise HTTPException(413, "文件超过 20 MB 上限")
     try:
-        raw = await file.read()
-        if not raw:
-            raise HTTPException(status_code=422, detail="文件内容不能为空")
-        if len(raw) > 20 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="文件超过 20MB 上限")
-        text = raw.decode("utf-8-sig")
-        service: KnowledgeBaseService = request.app.state.knowledge_base_service
-        result = await asyncio.to_thread(service.upload_by_str, text, Path(file.filename).name)
-        return {"filename": Path(file.filename).name, "result": result}
-    except UnicodeDecodeError as exc:
-        raise HTTPException(status_code=400, detail="文件必须使用 UTF-8 编码") from exc
-    except HTTPException:
-        raise
+        text = await asyncio.to_thread(read_upload, filename, raw)
+    except ValueError as exc:
+        raise HTTPException(422 if not raw.strip() else 400, str(exc)) from exc
+    try:
+        result = await asyncio.to_thread(
+            request.app.state.knowledge_base_service.upload_by_str, text, filename
+        )
+        return {"filename": filename, "result": result}
     except Exception as exc:
-        logger.exception("Knowledge base upload failed")
-        raise HTTPException(status_code=500, detail="文件入库失败，请检查服务配置") from exc
+        logger.error("入库失败 type=%s", type(exc).__name__)
+        raise HTTPException(500, "文件入库失败，请检查服务配置") from exc

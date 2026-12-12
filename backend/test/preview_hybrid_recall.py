@@ -7,22 +7,19 @@
 import os
 import sys
 
-from dotenv import load_dotenv
-
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import config
 from generation.rag_service import RagService
 
-load_dotenv()
-
-
 if __name__ == "__main__":
     query = "抢劫和盗窃有什么区别"
     rag = RagService()
-    docs = rag.hybrid_retriever.retrieve(query)
+    try:
+        docs, metrics = rag.hybrid_retriever.retrieve_with_metrics(query)
+        print("=== 本次检索 ===", metrics)
+    finally:
+        rag.shutdown()
 
     print("=== hybrid config ===")
     print(
@@ -39,5 +36,7 @@ if __name__ == "__main__":
 
     for i, doc in enumerate(docs, start=1):
         meta = doc.metadata or {}
-        print(f"\n[{i}] source={meta.get('source','')} chapter={meta.get('chapter','')} article={meta.get('article_no','')}")
+        print(
+            f"\n[{i}] source={meta.get('source', '')} chapter={meta.get('chapter', '')} article={meta.get('article_no', '')}"
+        )
         print(doc.page_content[:220].replace("\n", " "))

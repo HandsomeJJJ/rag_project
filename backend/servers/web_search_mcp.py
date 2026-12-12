@@ -1,63 +1,87 @@
+"""只返回搜索结果摘要。上游超时、页面变化与无结果均明确标记。"""
+
 from __future__ import annotations
 
+import math
 import os
-import re
-from urllib.parse import urljoin
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlparse
 
 import requests
 from mcp.server.fastmcp import FastMCP
 
-#用于模拟浏览器的 User-Agent，避免被搜索引擎屏蔽
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/125.0 Safari/537.36"
-)
-
 mcp = FastMCP("web-search", json_response=True)
+SEARCH_URL = "https://html.duckduckgo.com/html/"
 
-# DuckDuckGo 的 HTML 搜索接口，返回结果较为简洁，适合快速抓取和解析
+
+class ResultParser(HTMLParser):
+    """按链接类名提取结果，允许属性换序、额外 CSS 类和内联标签。"""
+
+    def __init__(self, limit: int):
+        super().__init__()
+        self.limit = limit
+        self.items: list[dict[str, str]] = []
+        self.pending: dict[str, str] = {}
+        self.field = ""
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "a" or len(self.items) >= self.limit:
+            return
+        self.field = ""
+        self.parts.clear()
+        props = dict(attrs)
+        classes = (props.get("class") or "").split()
+        if "result__a" in classes:
+            self.pending = {}
+            href = props.get("href")
+            if href:
+                url = urljoin(SEARCH_URL, href)
+                if urlparse(url).scheme in ("http", "https"):
+                    self.pending["url"] = url
+                    self.field = "title"
+        elif "result__snippet" in classes and self.pending.get("title"):
+            self.field = "snippet"
+
+    def handle_data(self, data):
+        if self.field:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.field:
+            text = " ".join("".join(self.parts).split())
+            self.pending[self.field] = text[:800]
+            if self.field == "snippet" and text:
+                self.items.append(self.pending)
+                self.pending = {}
+            self.field = ""
+
+
 def _search_duckduckgo(query: str, max_results: int) -> list[dict[str, str]]:
-    # 超时压到 8 秒：搜索不可用时快速失败并让模型改答，而不是拖住整轮对话。
     timeout = float(os.getenv("SEARCH_TIMEOUT_SECONDS", "8"))
-    resp = requests.get(
-        "https://html.duckduckgo.com/html/",
-        params={"q": query},
-        headers={"User-Agent": USER_AGENT},
-        timeout=timeout,
-    )
+    if not math.isfinite(timeout) or timeout <= 0:
+        timeout = 8
+    resp = requests.get(SEARCH_URL, params={"q": query}, timeout=timeout)
     resp.raise_for_status()
-    html = resp.text
+    parser = ResultParser(max_results)
+    parser.feed(resp.text)
+    parser.close()
+    return parser.items
 
-    items: list[dict[str, str]] = []
-    blocks = re.findall(
-        r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>.*?'
-        r'<a[^>]+class="result__snippet"[^>]*>(.*?)</a>',
-        html,
-        flags=re.S,
-    )
 
-    for href, title_html, snippet_html in blocks[:max_results]:
-        title = re.sub(r"<.*?>", "", title_html)
-        snippet = re.sub(r"<.*?>", "", snippet_html)
-        items.append(
-            {
-                "title": re.sub(r"\s+", " ", title).strip(),
-                "url": urljoin("https://duckduckgo.com", href),
-                "snippet": re.sub(r"\s+", " ", snippet).strip(),
-            }
-        )
-
-    return items
-
-# 定义 MCP 工具，暴露给外部调用
 @mcp.tool()
 def web_search(query: str, max_results: int = 5) -> dict[str, object]:
-    """Search the web and return a compact result list."""
-    max_results = max(1, min(int(max_results), 10))
-    results = _search_duckduckgo(query, max_results)
+    """Search public information with a short, non-personal query."""
+    query = query.strip()
+    if not query or len(query) > 256:
+        return {"status": "invalid_query", "count": 0, "results": []}
+    try:
+        results = _search_duckduckgo(query, max(1, min(int(max_results), 10)))
+    except (requests.RequestException, ValueError):
+        # 避免把异常里的完整查询 URL 回传给用户或模型。
+        return {"status": "unavailable", "count": 0, "results": []}
     return {
-        "query": query,
+        "status": "ok" if results else "no_results",
         "count": len(results),
         "results": results,
     }
@@ -65,4 +89,3 @@ def web_search(query: str, max_results: int = 5) -> dict[str, object]:
 
 if __name__ == "__main__":
     mcp.run()
-

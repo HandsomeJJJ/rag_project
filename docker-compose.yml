@@ -1,33 +1,30 @@
 services:
   backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: legal-rag-backend
-    working_dir: /workspace
-    env_file:
-      - .env
+    build: ./backend
+    init: true
+    env_file: .env
     environment:
-      PYTHONPATH: /workspace/backend
-      MCP_SERVER_CONFIG_PATH: /workspace/mcp_servers.json
-      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080
+      CHROMA_DIR: /workspace/chroma_db
+      CHAT_HISTORY_DIR: /workspace/chat_history
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
-      - ./data:/workspace/data
+      - ./data:/workspace/data:ro
       - ./chroma_db:/workspace/chroma_db
       - ./chat_history:/workspace/chat_history
       - ./mcp_servers.json:/workspace/mcp_servers.json:ro
-      - ./md5.text:/workspace/md5.text
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health',timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 60s
     restart: unless-stopped
-
   frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    container_name: legal-rag-frontend
+    build: ./frontend
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     restart: unless-stopped

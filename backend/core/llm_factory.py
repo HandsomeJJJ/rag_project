@@ -13,9 +13,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 
 from core import config
+
+logger = logging.getLogger(__name__)
 
 
 def compatible_base_url() -> str:
@@ -52,7 +55,7 @@ def _thinking_for(model_name: str) -> bool:
 
 
 def build_chat_model(model_name: str, temperature: float | None = None):
-    """按优先级构造 chat 模型；任何一层失败都继续降级，不抛给调用方。"""
+    """按优先级构造模型，最后一个客户端初始化失败时让调用方处理。"""
     temp = _temperature_for(model_name) if temperature is None else temperature
 
     if use_compatible_mode():
@@ -66,17 +69,25 @@ def build_chat_model(model_name: str, temperature: float | None = None):
                 temperature=temp,
                 streaming=True,
                 max_retries=2,
+                timeout=config.model_request_timeout,
                 # enable_thinking 是 DashScope 专有参数，需要 extra_body 透传。
                 extra_body={"enable_thinking": _thinking_for(model_name)},
             )
         except Exception as exc:
-            print(f"[LLM] OpenAI 兼容端点不可用，回退 tongyi: {type(exc).__name__}: {exc}")
+            logger.warning("兼容模型客户端初始化失败，尝试原生 SDK (%s)", type(exc).__name__)
 
+    native_options = {
+        "temperature": temp,
+        "enable_thinking": _thinking_for(model_name),
+        "request_timeout": config.model_request_timeout,
+    }
     try:
         from langchain.chat_models import init_chat_model
 
-        return init_chat_model(model=model_name, model_provider="tongyi", temperature=temp)
+        return init_chat_model(
+            model=model_name, model_provider="tongyi", model_kwargs=native_options
+        )
     except Exception:
         from langchain_community.chat_models.tongyi import ChatTongyi
 
-        return ChatTongyi(model=model_name)
+        return ChatTongyi(model=model_name, model_kwargs=native_options)

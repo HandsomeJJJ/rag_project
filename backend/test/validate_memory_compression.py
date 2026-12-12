@@ -53,40 +53,42 @@ def show_case(title: str, messages):
 def run_file_history_demo():
     with tempfile.TemporaryDirectory() as tmpdir:
         with temp_config(chat_history_directory=tmpdir):
-            history = hs.FileChatMessageHistory("chat_demo", tmpdir)
-            # 先写入 7 轮，触发摘要。
-            history.add_messages(build_round_messages(7, 40))
-            # 再追加 1 轮，观察摘要与最近轮次保留策略。
-            history.add_messages(build_round_messages(1, 30))
-
-            loaded = history.messages
-            print("=" * 72)
-            print("[FILE HISTORY DEMO] 本地历史文件写入后状态")
-            print(f"历史消息条数: {len(loaded)}")
-            print("消息类型:", [m.type for m in loaded])
-            print("是否存在摘要:", any(hs._is_summary_message(m) for m in loaded))
-            print("会话文件:", os.path.join(tmpdir, "chat_demo"))
+            for i in range(8):
+                hs.commit_turn("chat_demo", f"Q{i}", f"A{i}", {}, expected_revision=i)
+                context, rev = hs.load_context("chat_demo")
+                print(
+                    "轮次",
+                    rev,
+                    "完整记录",
+                    len(hs.get_session("chat_demo")["messages"]),
+                    "上下文",
+                    len(context),
+                    "是否有摘要",
+                    any(hs._is_summary_message(m) for m in context),
+                )
 
 
 def main():
     with temp_config(
-        memory_keep_recent_rounds=4,
-        memory_summary_trigger_rounds=6,
-        memory_history_max_tokens=1500,
-        memory_summary_max_chars=800,
         memory_summary_enabled=True,
         memory_summary_tag="[SESSION_SUMMARY]",
     ):
         # 通过 mock 固定摘要输出，避免验证时依赖外部模型服务。
-        with patch("memory.history_store._summarize_messages", return_value="[mock] 这是压缩摘要"):
+        with patch(
+            "memory.history_store._summarize_messages",
+            return_value="[mock] 这是压缩摘要",
+        ):
             show_case("短会话，不触发摘要", build_round_messages(rounds=3, chars_per_msg=20))
             show_case("达到阈值，触发摘要", build_round_messages(rounds=8, chars_per_msg=20))
 
         with patch("memory.history_store._summarize_messages", return_value="[mock] 短摘要"):
             with temp_config(memory_history_max_tokens=180):
-                show_case("超预算，触发删旧轮次", build_round_messages(rounds=10, chars_per_msg=120))
+                show_case(
+                    "超预算，只压缩模型上下文",
+                    build_round_messages(rounds=10, chars_per_msg=120),
+                )
 
-        with patch("memory.history_store._summarize_messages", return_value="[mock] 文件摘要"):
+        with patch("memory.history_store._summarize_messages", return_value="[mock] 增量摘要"):
             run_file_history_demo()
 
     print("=" * 72)

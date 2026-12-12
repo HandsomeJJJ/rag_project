@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -7,6 +8,8 @@ from langchain_core.tools import BaseTool, StructuredTool, tool
 from pydantic import Field, create_model
 
 from agent.mcp_client import MCPClientManager, MCPToolInfo
+
+logger = logging.getLogger(__name__)
 
 JSON_TYPE_MAP = {
     "string": str,
@@ -31,7 +34,12 @@ class MCPToolExecutor:
     def list_tool_infos(self, refresh: bool = False) -> list[MCPToolInfo]:
         return self.client_manager.list_tools_sync(refresh=refresh)
 
-    def execute(self, server_name: str, tool_name: str, arguments: dict[str, Any] | None = None) -> str:
+    async def alist_tool_infos(self, refresh: bool = False) -> list[MCPToolInfo]:
+        return await self.client_manager.list_tools(refresh=refresh)
+
+    def execute(
+        self, server_name: str, tool_name: str, arguments: dict[str, Any] | None = None
+    ) -> str:
         return self.client_manager.call_tool_sync(server_name, tool_name, arguments or {})
 
     async def aexecute(
@@ -53,10 +61,19 @@ def bound_tool_name(info: MCPToolInfo) -> str:
 class MCPToolRegistry:
     """维护 绑定名 → (server, 真实工具名) 的反查表。"""
 
-    def __init__(self, infos: list[MCPToolInfo]):
+    def __init__(self, infos: list[MCPToolInfo], *, generic: bool = False):
         self._map: dict[str, tuple[str, str]] = {}
+        self._generic = {(info.server_name, info.name) for info in infos} if generic else set()
+        if generic:
+            return
         for info in infos:
-            self._map[bound_tool_name(info)] = (info.server_name, info.name)
+            name = bound_tool_name(info)
+            if name in self._map:
+                raise ValueError("MCP 工具名归一化后冲突，请使用通用工具")
+            self._map[name] = (info.server_name, info.name)
+
+    def allows_generic(self, server_name: str, tool_name: str) -> bool:
+        return (server_name, tool_name) in self._generic
 
     def resolve(self, bound_name: str) -> tuple[str, str] | None:
         return self._map.get(str(bound_name or ""))
@@ -76,9 +93,9 @@ def _build_args_schema(info: MCPToolInfo):
         field_type = JSON_TYPE_MAP.get(str((spec or {}).get("type", "")), Any)
         description = str((spec or {}).get("description", "") or "")
         if key in required:
-            fields[sanitize_name(key)] = (field_type, Field(..., description=description))
+            fields[key] = (field_type, Field(..., description=description))
         else:
-            fields[sanitize_name(key)] = (field_type, Field(default=None, description=description))
+            fields[key] = (field_type, Field(default=None, description=description))
 
     if not fields:
         fields = {"arguments": (dict, Field(default_factory=dict, description="工具入参"))}
@@ -105,7 +122,9 @@ def build_mcp_tool(executor: MCPToolExecutor):
     return mcp_call_tool
 
 
-def build_mcp_tools(executor: MCPToolExecutor, infos: list[MCPToolInfo] | None = None) -> list[BaseTool]:
+def build_mcp_tools(
+    executor: MCPToolExecutor, infos: list[MCPToolInfo] | None = None
+) -> list[BaseTool]:
     """为每个 MCP 工具生成带真实入参 schema 的 LangChain 工具。"""
     tools: list[BaseTool] = []
     for info in infos or []:
@@ -113,9 +132,7 @@ def build_mcp_tools(executor: MCPToolExecutor, infos: list[MCPToolInfo] | None =
         args_schema = _build_args_schema(info)
         server_name, real_tool = info.server_name, info.name
 
-        async def _acall(
-            _server: str = server_name, _tool: str = real_tool, **kwargs: Any
-        ) -> str:
+        async def _acall(_server: str = server_name, _tool: str = real_tool, **kwargs: Any) -> str:
             cleaned = {key: value for key, value in kwargs.items() if value is not None}
             return await executor.aexecute(_server, _tool, cleaned)
 
@@ -134,5 +151,5 @@ def build_mcp_tools(executor: MCPToolExecutor, infos: list[MCPToolInfo] | None =
                 )
             )
         except Exception as exc:
-            print(f"[MCP] 工具 {info.qualified_name} 转换失败，交给元工具兜底: {exc}")
+            logger.warning("MCP 工具结构转换失败 (%s)", type(exc).__name__)
     return tools

@@ -3,13 +3,18 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import logging
+import math
 import os
 import sys
 import threading
-from contextlib import AsyncExitStack
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
 
 def _resolve_python_command(command: str) -> str:
     """把裸 `python`/`python3` 解析成当前进程解释器。
@@ -19,7 +24,7 @@ def _resolve_python_command(command: str) -> str:
     """
     if os.getenv("MCP_RESOLVE_PYTHON", "1") == "0":
         return command
-    if os.path.basename(command) not in {"python", "python3", "py"}:
+    if command not in {"python", "python3", "py"}:
         return command
     return sys.executable or command
 
@@ -35,7 +40,7 @@ class MCPServerSpec:
     transport: str = "stdio"
 
     @classmethod
-    def from_mapping(cls, raw: dict[str, Any]) -> "MCPServerSpec | None":
+    def from_mapping(cls, raw: dict[str, Any]) -> MCPServerSpec | None:
         name = str(raw.get("name") or raw.get("server_name") or raw.get("id") or "").strip()
         raw_command = str(raw.get("command") or raw.get("exec") or "").strip()
         command = _resolve_python_command(raw_command)
@@ -55,7 +60,7 @@ class MCPServerSpec:
             env = {
                 **env,
                 "PATH": bin_dir + os.pathsep + env.get("PATH", os.environ.get("PATH", "")),
-                "VIRTUAL_ENV": os.environ.get("VIRTUAL_ENV", os.path.dirname(os.path.dirname(bin_dir))),
+                "VIRTUAL_ENV": os.environ.get("VIRTUAL_ENV", os.path.dirname(bin_dir)),
             }
 
         cwd = raw.get("cwd") or None
@@ -195,9 +200,7 @@ def _parse_tools(result: Any, server_name: str) -> list[MCPToolInfo]:
     tools: list[MCPToolInfo] = []
     for tool in getattr(result, "tools", []) or []:
         input_schema = (
-            getattr(tool, "inputSchema", None)
-            or getattr(tool, "input_schema", None)
-            or {}
+            getattr(tool, "inputSchema", None) or getattr(tool, "input_schema", None) or {}
         )
         tools.append(
             MCPToolInfo(
@@ -210,93 +213,140 @@ def _parse_tools(result: Any, server_name: str) -> list[MCPToolInfo]:
     return tools
 
 
+@asynccontextmanager
+async def _open_session(spec: MCPServerSpec):
+    """stdio 和 ClientSession 必须在同一任务内进入并退出 AnyIO 上下文。"""
+    if spec.transport != "stdio":
+        raise NotImplementedError("仅支持 stdio 类型的 MCP 服务")
+    ClientSession, StdioServerParameters, stdio_client = _require_mcp_sdk()
+    params = StdioServerParameters(
+        command=spec.command,
+        args=list(spec.args),
+        env=spec.env or None,
+        cwd=spec.cwd,
+    )
+    async with (
+        stdio_client(params) as (read, write),
+        ClientSession(read, write) as session,
+    ):
+        await session.initialize()
+        yield session
+
+
+def _tool_result(result: Any) -> str:
+    if getattr(result, "isError", False):
+        # 第三方工具的异常可能包含完整输入、凭证或内部地址。
+        return "MCP 工具未成功执行，请勿将本次结果作为依据。"
+    return _stringify_tool_content(getattr(result, "content", result)) or "工具未返回内容。"
+
+
+def describe_tools(tools: list[MCPToolInfo]) -> str:
+    if not tools:
+        return "当前没有配置可用的外部 MCP 工具。"
+    lines = ["可用的外部 MCP 工具："]
+    for tool in tools:
+        lines.append(
+            f"- {tool.qualified_name}: {tool.description or '无描述'}\n"
+            f"  入参: {_tool_schema_text(tool.input_schema)}"
+        )
+    return "\n".join(lines)
+
+
 class MCPServerConnection:
-    """一条长驻的 stdio MCP 会话：子进程与 initialize 握手只发生一次。"""
+    """单个 owner 任务负责从握手直到关闭的整个生命周期。"""
 
     def __init__(self, spec: MCPServerSpec, call_timeout: float = 30.0):
         self.spec = spec
         self.call_timeout = call_timeout
         self.session = None
-        self._stack: AsyncExitStack | None = None
-        self._tools: list[MCPToolInfo] = []
+        self._owner: asyncio.Task | None = None
+        self._closing = asyncio.Event()
         self._lock = asyncio.Lock()
-        self.healthy = False
+        self._tools: list[MCPToolInfo] = []
 
-    async def start(self) -> list[MCPToolInfo]:
-        ClientSession, StdioServerParameters, stdio_client = _require_mcp_sdk()
-        await self.stop()
-
-        params = StdioServerParameters(
-            command=self.spec.command,
-            args=list(self.spec.args),
-            env=self.spec.env or None,
-            cwd=self.spec.cwd,
-        )
-        stack = AsyncExitStack()
-        try:
-            read, write = await stack.enter_async_context(stdio_client(params))
-            session = await stack.enter_async_context(ClientSession(read, write))
-            await session.initialize()
-            tools = _parse_tools(await session.list_tools(), self.spec.name)
-        except BaseException:
-            await stack.aclose()
-            self.session = None
-            self.healthy = False
-            raise
-
-        self._stack = stack
-        self.session = session
-        self._tools = tools
-        self.healthy = True
-        return list(tools)
-
-    async def stop(self) -> None:
-        stack, self.session, self.healthy = self._stack, None, False
-        self._stack = None
-        if stack is not None:
-            # 逆序退出：先关 ClientSession，再让 stdio_client 终止子进程。
-            try:
-                await stack.aclose()
-            except Exception:
-                pass
-
-    async def restart(self) -> list[MCPToolInfo]:
-        return await self.start()
-
-    async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None = None) -> str:
-        if self.session is None:
-            raise RuntimeError(f"MCP server 未启动: {self.spec.name}")
-        result = await asyncio.wait_for(
-            self.session.call_tool(tool_name, arguments or {}), self.call_timeout
-        )
-        text = _stringify_tool_content(getattr(result, "content", result))
-        if not text:
-            dump = getattr(result, "model_dump", None)
-            text = json.dumps(
-                {
-                    "server": self.spec.name,
-                    "tool": tool_name,
-                    "result": dump() if callable(dump) else str(result),
-                },
-                ensure_ascii=False,
-                default=str,
-            )
-        return text
+    @property
+    def healthy(self) -> bool:
+        return self.session is not None and not self._closing.is_set()
 
     @property
     def tools(self) -> list[MCPToolInfo]:
         return list(self._tools)
 
+    async def _serve(self, ready: asyncio.Future) -> None:
+        try:
+            async with _open_session(self.spec) as session:
+                self._tools = _parse_tools(await session.list_tools(), self.spec.name)
+                if ready.done():
+                    return
+                self.session = session
+                ready.set_result(self.tools)
+                await self._closing.wait()
+        except Exception as exc:
+            if not ready.done():
+                ready.set_exception(exc)
+            else:
+                logger.warning("MCP 连接关闭异常 (%s)", type(exc).__name__)
+        finally:
+            self.session = None
+            self._tools = []
+            if not ready.done():
+                ready.set_exception(ConnectionError("MCP 握手中断"))
+
+    async def start(self, *, refresh: bool = False) -> list[MCPToolInfo]:
+        async with self._lock:
+            if self.healthy and not refresh:
+                return self.tools
+            await self._close_owner()
+            self._closing = asyncio.Event()
+            ready = asyncio.get_running_loop().create_future()
+            self._owner = asyncio.create_task(
+                self._serve(ready), name=f"mcp-owner-{self.spec.name}"
+            )
+            try:
+                return await asyncio.wait_for(ready, self.call_timeout)
+            except BaseException:
+                self._owner.cancel()
+                await asyncio.gather(self._owner, return_exceptions=True)
+                self._owner = None
+                raise
+
+    async def _close_owner(self) -> None:
+        if self._owner is not None:
+            self._closing.set()
+            await self._owner
+            self._owner = None
+
+    async def stop(self) -> None:
+        async with self._lock:
+            await self._close_owner()
+
+    async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None = None) -> str:
+        if not self.healthy:
+            await self.start()
+        session = self.session
+        if session is None:
+            raise ConnectionError("MCP 未连接")
+        try:
+            result = await asyncio.wait_for(
+                session.call_tool(tool_name, arguments or {}), self.call_timeout
+            )
+            return _tool_result(result)
+        except asyncio.TimeoutError:
+            # 上游可能已执行成功，不自动重放有副作用的调用。
+            raise
+        except Exception:
+            async with self._lock:
+                if self.session is session:
+                    await self._close_owner()
+            raise
+
 
 class MCPConnectionPool:
-    """在专用事件循环线程上持有一组长驻连接，供同步与异步调用方共用。
-
-    单独起线程的原因：ClientSession 与创建它的 loop 绑定，而调用方可能来自
-    FastAPI 的 loop、Streamlit 的主线程，或 asyncio.to_thread 的工作线程。
-    """
+    """在专属事件循环上复用连接，外部请求只提交协程。"""
 
     def __init__(self, servers: list[MCPServerSpec], call_timeout: float = 30.0):
         self.connections = {s.name: MCPServerConnection(s, call_timeout) for s in servers}
+        self.call_timeout = call_timeout
         self._loop = asyncio.new_event_loop()
         self._ready = threading.Event()
         self._thread = threading.Thread(
@@ -310,111 +360,95 @@ class MCPConnectionPool:
         try:
             self._loop.run_forever()
         finally:
-            pending = [t for t in asyncio.all_tasks(self._loop) if not t.done()]
+            pending = asyncio.all_tasks(self._loop)
             for task in pending:
                 task.cancel()
             self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            self._loop.run_until_complete(self._loop.shutdown_asyncgens())
             self._loop.close()
 
-    def start(self, timeout: float = 60.0) -> dict[str, list[MCPToolInfo]]:
-        self._thread.start()
-        if not self._ready.wait(timeout):
-            raise RuntimeError("MCP 事件循环线程未启动")
-        return self.submit(self._astart_all(), timeout=timeout).result(timeout)
-
-    async def _astart_all(self) -> dict[str, list[MCPToolInfo]]:
-        started: dict[str, list[MCPToolInfo]] = {}
-        for name, conn in self.connections.items():
-            try:
-                started[name] = await conn.start()
-            except Exception as exc:
-                print(f"[MCP] server {name} 启动失败: {exc}")
-                started[name] = []
-                conn.healthy = False
-        return started
-
-    def submit(self, coro, timeout: float | None = None) -> concurrent.futures.Future:
+    def submit(self, coro) -> concurrent.futures.Future:
         if self._dead or not self._thread.is_alive():
+            coro.close()
             raise RuntimeError("MCP 连接池已关闭")
         return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
-    async def _await_from_any_loop(self, coro) -> Any:
-        # 把连接池 loop 上的协程转成"调用方所在 loop 可 await"的对象。
-        return await asyncio.wrap_future(self.submit(coro))
+    def _wait(self, coro, timeout: float):
+        pending = self.submit(coro)
+        try:
+            return pending.result(timeout)
+        except concurrent.futures.TimeoutError:
+            pending.cancel()
+            raise
+
+    def start(self) -> list[MCPToolInfo]:
+        self._thread.start()
+        if not self._ready.wait(self.call_timeout):
+            raise RuntimeError("MCP 事件循环线程未启动")
+        return self.list_tools_sync()
+
+    async def _list_all(self, refresh: bool) -> list[MCPToolInfo]:
+        async def load(conn: MCPServerConnection) -> list[MCPToolInfo]:
+            try:
+                return await conn.start(refresh=refresh)
+            except Exception as exc:
+                logger.warning("MCP 服务不可用 (%s)", type(exc).__name__)
+                return []
+
+        groups = await asyncio.gather(*(load(conn) for conn in self.connections.values()))
+        return [tool for group in groups for tool in group]
+
+    async def alist_tools(self, refresh: bool = False) -> list[MCPToolInfo]:
+        return await asyncio.wrap_future(self.submit(self._list_all(refresh)))
+
+    def list_tools_sync(self, refresh: bool = False) -> list[MCPToolInfo]:
+        # 额外给子进程退出及跨线程调度留少量时间。
+        return self._wait(self._list_all(refresh), self.call_timeout + 5)
 
     async def acall_tool(
         self, server_name: str, tool_name: str, arguments: dict[str, Any] | None = None
     ) -> str:
-        conn = self.connections.get(server_name)
-        if conn is None:
-            raise KeyError(f"Unknown MCP server: {server_name}")
-        return await self._await_from_any_loop(self._guarded_call(conn, tool_name, arguments))
-
-    async def _guarded_call(
-        self, conn: MCPServerConnection, tool_name: str, arguments: dict[str, Any] | None
-    ) -> str:
-        if not conn.healthy:
-            await conn.restart()
-        try:
-            return await conn.call_tool(tool_name, arguments)
-        except Exception:
-            # 会话可能在 server 崩溃后失效：重连一次再试，仍失败则交回上层降级。
-            await conn.restart()
-            return await conn.call_tool(tool_name, arguments)
-
-    async def alist_tools(self, refresh: bool = False) -> list[MCPToolInfo]:
-        return await self._await_from_any_loop(self._alisten_all(refresh))
-
-    async def _alisten_all(self, refresh: bool) -> list[MCPToolInfo]:
-        tools: list[MCPToolInfo] = []
-        for conn in self.connections.values():
-            if refresh or not conn.tools:
-                try:
-                    await conn.restart()
-                except Exception:
-                    continue
-            tools.extend(conn.tools)
-        return tools
+        conn = self.connections[server_name]
+        return await asyncio.wrap_future(self.submit(conn.call_tool(tool_name, arguments)))
 
     def call_tool_sync(
         self,
         server_name: str,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
-        timeout: float | None = None,
     ) -> str:
-        conn = self.connections.get(server_name)
-        if conn is None:
-            raise KeyError(f"Unknown MCP server: {server_name}")
-        return self.submit(self._guarded_call(conn, tool_name, arguments)).result(
-            timeout or self.connections[server_name].call_timeout + 30.0
-        )
+        conn = self.connections[server_name]
+        return self._wait(conn.call_tool(tool_name, arguments), 2 * self.call_timeout + 5)
 
-    def list_tools_sync(self, refresh: bool = False, timeout: float = 60.0) -> list[MCPToolInfo]:
-        return self.submit(self._alisten_all(refresh)).result(timeout)
+    async def _stop_all(self) -> None:
+        await asyncio.gather(*(c.stop() for c in self.connections.values()))
 
     def shutdown(self, timeout: float = 20.0) -> None:
         if self._dead:
             return
         try:
-            # 必须在置 _dead 之前提交，否则 submit 会拒绝并让协程从未被 await。
-            self.submit(self._astop_all()).result(timeout)
-        except Exception:
-            pass
+            self._wait(self._stop_all(), timeout)
+        except Exception as exc:
+            logger.warning("MCP 连接池未能正常关闭 (%s)", type(exc).__name__)
         finally:
             self._dead = True
             self._loop.call_soon_threadsafe(self._loop.stop)
             self._thread.join(timeout)
 
-    async def _astop_all(self) -> None:
-        for conn in self.connections.values():
-            await conn.stop()
-
     def live_servers(self) -> list[str]:
         return [name for name, conn in self.connections.items() if conn.healthy]
 
 
-# MCP客户端管理器
+def _run_sync(async_fn, *args):
+    """兼容从事件循环内调用的旧同步入口。异步业务路径直接 await。"""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(async_fn(*args))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
+        return worker.submit(lambda: asyncio.run(async_fn(*args))).result()
+
+
 class MCPClientManager:
     def __init__(self, servers: list[MCPServerSpec] | None = None, persistent: bool = True):
         self.servers = servers or []
@@ -423,7 +457,7 @@ class MCPClientManager:
         self._pool: MCPConnectionPool | None = None
 
     @classmethod
-    def from_environment(cls, persistent: bool = True) -> "MCPClientManager":
+    def from_environment(cls, persistent: bool = True) -> MCPClientManager:
         specs = []
         for item in _load_server_spec_items():
             spec = MCPServerSpec.from_mapping(item)
@@ -435,153 +469,109 @@ class MCPClientManager:
         return bool(self.servers)
 
     def start(self) -> bool:
-        """建立长驻连接；失败则退回"每次调用新建会话"的旧路径，保证功能不中断。"""
         if not self._persistent_enabled or self._pool is not None:
             return bool(self._pool)
-        pool = None
+        pool = MCPConnectionPool(self.servers, call_timeout=self._timeout())
         try:
-            pool = MCPConnectionPool(self.servers)
-            pool.start()
+            tools = pool.start()
+            if pool.live_servers():
+                self._pool = pool
+                self._tool_cache = tools
+                return True
         except Exception as exc:
-            print(f"[MCP] 长驻连接不可用，退回按调用新建会话: {exc}")
-            if pool is not None:
-                pool.shutdown()
-            return False
-
-        if not pool.live_servers():
-            pool.shutdown()
-            print("[MCP] 所有 MCP server 均未建立可用长驻连接，退回临时会话模式")
-            return False
-
-        self._pool = pool
-        return True
+            logger.warning("MCP 常驻连接不可用 (%s)", type(exc).__name__)
+        pool.shutdown()
+        return False
 
     def shutdown(self) -> None:
         if self._pool is not None:
             self._pool.shutdown()
             self._pool = None
+        self._tool_cache = None
 
     def has_live_servers(self) -> bool:
-        return bool(self._pool and self._pool.live_servers())
+        return bool(self.live_server_names())
 
     def live_server_names(self) -> list[str]:
         return self._pool.live_servers() if self._pool else []
 
-    def _server_map(self) -> dict[str, MCPServerSpec]:
-        return {server.name: server for server in self.servers}
-
     def _timeout(self) -> float:
         try:
-            return float(os.getenv("MCP_CALL_TIMEOUT", "30"))
+            seconds = float(os.getenv("MCP_CALL_TIMEOUT", "30"))
+            if math.isfinite(seconds) and seconds > 0:
+                return seconds
         except ValueError:
-            return 30.0
+            pass
+        return 30.0
 
     async def list_tools(self, refresh: bool = False) -> list[MCPToolInfo]:
+        if not self.servers:
+            return []
         if self._pool is not None:
             try:
-                tools = await self._pool.alist_tools(refresh=refresh)
-                self._tool_cache = tools
-                return list(tools)
+                self._tool_cache = await self._pool.alist_tools(refresh=refresh)
+                return list(self._tool_cache)
             except Exception as exc:
-                print(f"[MCP] 长驻会话列举工具失败，改用临时会话: {exc}")
+                logger.warning("MCP 工具发现改用临时会话 (%s)", type(exc).__name__)
         if self._tool_cache is not None and not refresh:
             return list(self._tool_cache)
-        if not self.servers:
-            self._tool_cache = []
-            return []
-        return list(await self._list_tools_ephemeral())
+        return await self._list_tools_ephemeral()
 
     async def _list_tools_ephemeral(self) -> list[MCPToolInfo]:
-        ClientSession, StdioServerParameters, stdio_client = _require_mcp_sdk()
-        tools: list[MCPToolInfo] = []
-        for server in self.servers:
-            if server.transport != "stdio":
-                continue
-            params = StdioServerParameters(
-                command=server.command,
-                args=list(server.args),
-                env=server.env or None,
-                cwd=server.cwd,
-            )
+        async def discover(server: MCPServerSpec) -> list[MCPToolInfo]:
+            async with _open_session(server) as session:
+                return _parse_tools(await session.list_tools(), server.name)
+
+        async def load(server: MCPServerSpec) -> list[MCPToolInfo]:
             try:
-                async with stdio_client(params) as (read, write):
-                    async with ClientSession(read, write) as session:
-                        await session.initialize()
-                        tools.extend(_parse_tools(await session.list_tools(), server.name))
+                return await asyncio.wait_for(discover(server), self._timeout())
             except Exception as exc:
-                print(f"[MCP] server {server.name} 连接失败: {exc}")
-        self._tool_cache = tools
-        return list(tools)
+                logger.warning("MCP 临时会话未能加载工具 (%s)", type(exc).__name__)
+                return []
+
+        groups = await asyncio.gather(*(load(server) for server in self.servers))
+        tools = [tool for group in groups for tool in group]
+        self._tool_cache = tools or None
+        return tools
 
     def list_tools_sync(self, refresh: bool = False) -> list[MCPToolInfo]:
         if self._pool is not None:
-            try:
-                return self._pool.list_tools_sync(refresh=refresh)
-            except Exception as exc:
-                print(f"[MCP] 长驻连接列举失败，改用临时会话: {exc}")
-        return asyncio.run(self.list_tools(refresh=refresh))
+            return self._pool.list_tools_sync(refresh=refresh)
+        if self._tool_cache is not None and not refresh:
+            return list(self._tool_cache)
+        if not self.servers:
+            return []
+        return _run_sync(self.list_tools, refresh)
 
-    async def call_tool(self, server_name: str, tool_name: str, arguments: dict[str, Any] | None = None) -> str:
-        if self._pool is not None:
-            if server_name not in self._pool.connections:
-                raise KeyError(f"Unknown MCP server: {server_name}")
-            return await self._pool.acall_tool(server_name, tool_name, arguments)
-
-        servers = self._server_map()
-        if server_name not in servers:
-            raise KeyError(f"Unknown MCP server: {server_name}")
-
-        server = servers[server_name]
-        if server.transport != "stdio":
-            raise NotImplementedError(f"Unsupported MCP transport: {server.transport}")
-
-        ClientSession, StdioServerParameters, stdio_client = _require_mcp_sdk()
-        params = StdioServerParameters(
-            command=server.command,
-            args=list(server.args),
-            env=server.env or None,
-            cwd=server.cwd,
-        )
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                result = await asyncio.wait_for(
-                    session.call_tool(tool_name, arguments or {}), self._timeout()
-                )
-                text = _stringify_tool_content(getattr(result, "content", result))
-                if not text:
-                    text = json.dumps(
-                        {
-                            "server": server_name,
-                            "tool": tool_name,
-                            "result": getattr(result, "model_dump", lambda: str(result))(),
-                        },
-                        ensure_ascii=False,
-                        default=str,
-                    )
-                return text
-
-    def call_tool_sync(
-        self, server_name: str, tool_name: str, arguments: dict[str, Any] | None = None
+    async def call_tool(
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
     ) -> str:
         if self._pool is not None:
-            return self._pool.call_tool_sync(
-                server_name, tool_name, arguments, timeout=self._timeout() + 30.0
-            )
-        return asyncio.run(self.call_tool(server_name, tool_name, arguments))
+            return await self._pool.acall_tool(server_name, tool_name, arguments)
+
+        server = {s.name: s for s in self.servers}[server_name]
+
+        async def invoke() -> str:
+            async with _open_session(server) as session:
+                return _tool_result(await session.call_tool(tool_name, arguments or {}))
+
+        return await asyncio.wait_for(invoke(), self._timeout())
+
+    def call_tool_sync(
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> str:
+        if self._pool is not None:
+            return self._pool.call_tool_sync(server_name, tool_name, arguments)
+        return _run_sync(self.call_tool, server_name, tool_name, arguments)
 
     def describe_tools_text(self, refresh: bool = False) -> str:
-        try:
-            tools = self.list_tools_sync(refresh=refresh)
-        except Exception as exc:
-            return f"当前无法加载外部 MCP 工具: {exc}"
-        if not tools:
-            return "当前没有配置可用的外部 MCP 工具。"
+        return describe_tools(self.list_tools_sync(refresh=refresh))
 
-        lines = ["可用的外部 MCP 工具："]
-        for tool in tools:
-            lines.append(
-                f"- {tool.qualified_name}: {tool.description or '无描述'}\n"
-                f"  入参: {_tool_schema_text(tool.input_schema)}"
-            )
-        return "\n".join(lines)
+    async def adescribe_tools_text(self, refresh: bool = False) -> str:
+        return describe_tools(await self.list_tools(refresh=refresh))

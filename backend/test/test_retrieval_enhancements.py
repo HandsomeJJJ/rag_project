@@ -16,8 +16,8 @@ from langchain_core.documents import Document
 
 from core import config
 from generation.citations import cited_articles, extract_citations
-from retrieval.neighbor_expansion import cn_number_to_int, expand_with_neighbors
 from retrieval import reranker
+from retrieval.neighbor_expansion import cn_number_to_int, expand_with_neighbors
 
 
 def doc(article, end, body, section="第一节", chapter="第二章", source="f.txt"):
@@ -37,9 +37,18 @@ def doc(article, end, body, section="第一节", chapter="第二章", source="f.
 class TestChineseNumerals(unittest.TestCase):
     def test_common_article_numbers(self):
         cases = {
-            "一": 1, "十": 10, "十二": 12, "二十": 20, "二十五": 25,
-            "一百": 100, "一百二十三": 123, "二百十三": 213,
-            "一千零五": 1005, "30": 30, "": None, "甲": None,
+            "一": 1,
+            "十": 10,
+            "十二": 12,
+            "二十": 20,
+            "二十五": 25,
+            "一百": 100,
+            "一百二十三": 123,
+            "二百十三": 213,
+            "一千零五": 1005,
+            "30": 30,
+            "": None,
+            "甲": None,
         }
         for text, expected in cases.items():
             cleaned = text.replace("条", "")
@@ -85,7 +94,14 @@ class TestReranker(unittest.TestCase):
         self.assertEqual([d.page_content for d in out], ["A", "B"])
 
     def test_reordered_by_relevance_score(self):
-        payload = {"output": {"results": [{"index": 1, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.1}]}}
+        payload = {
+            "output": {
+                "results": [
+                    {"index": 1, "relevance_score": 0.9},
+                    {"index": 0, "relevance_score": 0.1},
+                ]
+            }
+        }
         with patch.dict(os.environ, {"DASHSCOPE_API_KEY": "k"}):
             with patch("retrieval.reranker.requests.post") as post:
                 post.return_value.json.return_value = payload
